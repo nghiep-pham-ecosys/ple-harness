@@ -1476,6 +1476,12 @@ class Agent:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
     self.prompt_tokens = reply.usage.prompt_tokens or 0
+    print(
+        f"model call: {self.prompt_tokens} in /"
+        f" {reply.usage.completion_tokens or 0} out tokens",
+        file=sys.stderr,
+        flush=True,
+    )
     await self.report(reply)
 
   async def report(self, reply: Reply) -> None:
@@ -1509,6 +1515,9 @@ class Agent:
       The tool output or error string.
     """
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    # Mirror each step to stderr so `docker logs` of the serve container
+    # shows live progress (the evaluator log above is only saved at the end).
+    print(f"step {name} {json.dumps(args)[:200]}", file=sys.stderr, flush=True)
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
