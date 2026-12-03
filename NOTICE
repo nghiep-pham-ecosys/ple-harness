@@ -1,0 +1,7 @@
+ple-harness
+Copyright 2026 Pham Quoc Nghiep
+
+This product includes software from google-research/ple
+(https://github.com/google-research/ple, commit 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2),
+Copyright 2026 Google LLC, licensed under the Apache License, Version 2.0.
+Files derived from it keep their original copyright headers.

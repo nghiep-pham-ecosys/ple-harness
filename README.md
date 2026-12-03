@@ -1,0 +1,37 @@
+# ple-harness
+
+An agent harness for the Physical-Engineering's Last Exam (PLE) benchmark, built for the
+[Kaggle PLE competition](https://www.kaggle.com/competitions/physical-engineerings-last-exam).
+PLE has 85 engineering tasks (29 public dev tasks, 56 hidden test tasks); the harness drives a model
+through each task over the PLE serve protocol and is graded on the deliverables it writes.
+
+## Starting point
+
+The first commit copies the `custom-openai` reference harness (`serve.py`, `taskbridge.py`) from
+[google-research/ple](https://github.com/google-research/ple) at commit `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2`, under the
+Apache License 2.0. Changes from that point are in the git history. See `NOTICE`.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `submission.yaml` | Entry name, the `google-cloud/<id>` model the harness calls, install and serve commands |
+| `serve.py`, `taskbridge.py` | The harness: a WebSocket server on `$PORT` |
+| `artifacts/` | Dev-set outputs exported by `eval/run.py` (never edited by hand) |
+| `docs/` | Plan, experiment log, writeup draft |
+
+## Run
+
+Checks and dev runs use the competition repository (`google-research/ple`), cloned outside this repo:
+
+```bash
+uv run python -m kit check ../ple-harness
+uv run python eval/run.py ../ple-harness
+```
+
+No API key is ever stored here. Model URLs and keys come from the environment or an `--env-file` kept
+outside the repo.
+
+## Licence
+
+Apache License 2.0 (`LICENSE`).
