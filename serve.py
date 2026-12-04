@@ -59,6 +59,9 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+# Input tokens one task may send in all (0: no limit). Past it, the agent stops
+# and writes its summary, so one runaway task cannot spend a run's budget.
+TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "0"))
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
@@ -806,6 +809,7 @@ class Agent:
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
+    self.input_used = 0  # input tokens sent over the whole task (TOKEN_BUDGET)
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
@@ -852,6 +856,8 @@ class Agent:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
+      if TOKEN_BUDGET and self.input_used >= TOKEN_BUDGET:
+        return await self.finish("The token budget for this task is used up.")
       try:
         reply = await self.complete(head=head)
       except OutOfTime:
@@ -1476,6 +1482,7 @@ class Agent:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
     self.prompt_tokens = reply.usage.prompt_tokens or 0
+    self.input_used += self.prompt_tokens
     print(
         f"model call: {self.prompt_tokens} in /"
         f" {reply.usage.completion_tokens or 0} out tokens",

@@ -22,3 +22,5 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 # 32,000-token reply (raise it for a model with a larger window)
 env:
   COMPACT_AT_TOKENS: "90000"
+  # stop one task after 12 M input tokens in all: in dev run 2 three tasks used 60-68 M each and scored 0
+  TOKEN_BUDGET: "12000000"
