@@ -62,6 +62,13 @@ COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 # Input tokens one task may send in all (0: no limit). Past it, the agent stops
 # and writes its summary, so one runaway task cannot spend a run's budget.
 TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "0"))
+# (share of TOKEN_BUDGET, note added to the next tool result once that share is used)
+BUDGET_NOTES = (
+    (0.5, "[Half of your model budget is used. Make sure every deliverable already exists in its final place and"
+          " format, even if rough.]"),
+    (0.85, "[Most of your model budget is used. Stop new analysis: update and package every deliverable now"
+           " (for example the required zip), check it against /tmp/work/checklist.md, then finish.]"),
+)
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
@@ -137,13 +144,22 @@ starts in {workdir}), read_file, write_file and edit_file. The container has no 
 
 How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
+- First write /tmp/work/checklist.md: every deliverable (path, name, format) and every hard requirement the task \
+states (limits, gates, connections, required fields). Then create every deliverable at once, even as a rough \
+draft, where and in the format the task asks, and keep it valid as you improve it: a partial deliverable earns \
+credit, a missing one earns none.
+- Read each source document once: convert PDFs, spreadsheets and drawings to text under /tmp/work/, and record the \
+facts, numbers and decisions you will need in /tmp/work/notes.md as you go. Later, read those files instead of the \
+originals. Save scripts you run more than once under /tmp/work/ rather than retyping them.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
-improve it.
-- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
+- Produce office and binary formats (docx, xlsx, pdf, zip, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
-- Before you finish, open every deliverable again and check that it is complete and readable.
+- Before you finish, run code that checks each item of /tmp/work/checklist.md against the files you produced, and \
+open every deliverable again. In your summary, call a requirement met only if such a check showed it; name the \
+ones that failed or were not checked.
+- Your model use has a budget. You will be told when half and most of it are used; then finish and package what \
+you have rather than start new work.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
@@ -161,7 +177,8 @@ to run it.
 
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
 continue without them: what the task requires, what you found in the files, every file you created or changed (with \
-its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+its path and state), the numbers and decisions so far, and what remains to do. Be specific. Keep /tmp/work/notes.md \
+and /tmp/work/checklist.md up to date and name them here; after this, read them instead of the original documents."""
 
 
 def tool(
@@ -810,6 +827,7 @@ class Agent:
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
     self.input_used = 0  # input tokens sent over the whole task (TOKEN_BUDGET)
+    self.budget_noted: set[float] = set()  # BUDGET_NOTES shares already shown
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
@@ -857,7 +875,9 @@ class Agent:
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
       if TOKEN_BUDGET and self.input_used >= TOKEN_BUDGET:
-        return await self.finish("The token budget for this task is used up.")
+        return await self.finish(
+            "The model budget for this task is used up. Your deliverables are graded as they are now."
+        )
       try:
         reply = await self.complete(head=head)
       except OutOfTime:
@@ -919,6 +939,11 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if TOKEN_BUDGET:
+        for share, note in BUDGET_NOTES:
+          if self.input_used >= share * TOKEN_BUDGET and share not in self.budget_noted:
+            self.budget_noted.add(share)
+            self.messages[-1]["content"] += "\n" + note
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
