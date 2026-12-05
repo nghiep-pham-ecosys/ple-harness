@@ -333,10 +333,14 @@ ids = run.select_tasks(os.environ.get("TASKS") or None, dev)
 found = run.resolve_tasks(ids, None, dict(os.environ))
 missing = []
 for t in ids:
+    # only tasks whose verifier starts from the task image need one (eval/run.py: metadata verifier_image == "task")
+    if (run.task_toml(found[t]).get("metadata") or {}).get("verifier_image") != "task":
+        continue
     tag = f"plebench-task-{t}:{run.tree_sha256(found[t] / 'environment')[:20]}"
     if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
         missing.append(t)
-print(f"images: {len(ids) - len(missing)} of {len(ids)} present; missing: {', '.join(missing) or 'none'}", flush=True)
+need = [t for t in ids if (run.task_toml(found[t]).get("metadata") or {}).get("verifier_image") == "task"]
+print(f"task images: {len(need) - len(missing)} of {len(need)} needed present ({len(ids)} tasks); missing: {', '.join(missing) or 'none'}", flush=True)
 unexpected = [t for t in missing if t not in os.environ.get("EXPECTED_MISSING", "").split(",")]
 if unexpected:
     print(f"BUILD-STOP: unexpected missing images {', '.join(unexpected)} (dataset commit changed?)", flush=True)
