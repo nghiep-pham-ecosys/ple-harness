@@ -101,7 +101,7 @@ BUCKET_ACCOUNT=${BUCKET_ACCOUNT:-$ACCOUNT}
 
 needs_mode() {
   case "$MODE" in
-    gemini-full) [ "$PILOT" = 0 ] || die "--pilot belongs to --mode gpt-oss; gemini-full always runs the 29 tasks" ;;
+    gemini-full) [ "$PILOT" = 0 ] || die "--pilot belongs to --mode gpt-oss; gemini-full runs the 29 tasks, or C_TASKS when run C is split" ;;
     gpt-oss) ;;
     "") die "missing --mode (gemini-full or gpt-oss)" ;;
     *) die "unknown --mode $MODE (gemini-full or gpt-oss)" ;;
@@ -113,7 +113,12 @@ needs_mode() {
 mode_settings() {
   needs_mode
   if [ "$MODE" = gemini-full ]; then
-    MODEL_API=$GEMINI_MODEL; EXPORT=1; TASKS=""; EXPECTED_MISSING=$UNBUILT_TASKS
+    MODEL_API=$GEMINI_MODEL; EXPORT=1; TASKS=${C_TASKS:-}; EXPECTED_MISSING=$UNBUILT_TASKS
+    # C_TASKS splits run C across accounts: each part exports its own tasks, and the kit's export merges task folders
+    # into the entry's artifacts/ without touching the others (kit/export.py into_entry); keep the harness commit equal
+    if [ -n "$TASKS" ]; then
+      EXPECTED_MISSING=$(tr ',' '\n' <<<"$UNBUILT_TASKS" | grep -Fx -f <(tr ',' '\n' <<<"$TASKS") | paste -sd, -)
+    fi
     SETTINGS=()  # as committed: COMPACT_AT_TOKENS 90000, COMPACT_TARGET_TOKENS 60000, TOKEN_BUDGET 10000000
     : "${RUN_NAME:=c-gemini-full}"; : "${HARD_STOP_MIN:=1440}"
   else
