@@ -59,3 +59,6 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
 - H4: package checkpoints at 30, 50 and 80 % of budget or time: when a deliverable the task names is missing or was
   not written in the last 25 calls (or, with none named, `/tmp/work/package.py` is missing), a note asks to run the
   one re-runnable `/tmp/work/package.py` that the system prompt now asks for.
+- H5: after 20 model calls with no file written under `/tmp/work/` or a deliverable's folder (by `write_file`,
+  `edit_file` or a command, found by modification time), a note asks to record what blocks the work in `notes.md`,
+  run `package.py` and change approach.
