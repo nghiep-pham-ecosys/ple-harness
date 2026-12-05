@@ -43,3 +43,10 @@ One entry per dev run: date, commit, model, tasks, score, cost, notes.
 
 - Per-trial numbers, causes and the next-run design: `docs/design-2026-12-05.md`.
 - Cost: Vertex not on the Console yet (about 24 h lag).
+
+## 2026-12-05 harness changes for dev run B (ple-harness#9)
+
+Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no model call, no cloud run.
+
+- H1: every model call counts toward `TOKEN_BUDGET`, compaction notes calls included; each prints a `serve.log` line
+  `model call: N in / C cached / M out tokens (call|notes K, used U of B)`.

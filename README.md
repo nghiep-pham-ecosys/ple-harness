@@ -17,6 +17,7 @@ Apache License 2.0. Changes from that point are in the git history. See `NOTICE`
 |---|---|
 | `submission.yaml` | Entry name, the `google-cloud/<id>` model the harness calls, install and serve commands |
 | `serve.py`, `taskbridge.py` | The harness: a WebSocket server on `$PORT` |
+| `tests/` | Unit tests: a fake OpenAI-compatible endpoint and a fake task session, no model call |
 | `artifacts/` | Dev-set outputs exported by `eval/run.py` (never edited by hand) |
 | `docs/` | Plan, experiment log, writeup draft |
 
@@ -27,6 +28,12 @@ Checks and dev runs use the competition repository (`google-research/ple`), clon
 ```bash
 uv run python -m kit check ../ple-harness
 uv run python eval/run.py ../ple-harness
+```
+
+Unit tests need the packages in `requirements.txt` and call no model:
+
+```bash
+uv run --no-project --python 3.12 --with-requirements requirements.txt python -m unittest discover -s tests -v
 ```
 
 No API key is ever stored here. Model URLs and keys come from the environment or an `--env-file` kept
