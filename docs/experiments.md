@@ -62,3 +62,5 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
 - H5: after 20 model calls with no file written under `/tmp/work/` or a deliverable's folder (by `write_file`,
   `edit_file` or a command, found by modification time), a note asks to record what blocks the work in `notes.md`,
   run `package.py` and change approach.
+- H6: `TOKEN_BUDGET` 10,000,000 in `submission.yaml` (was 14,000,000), every call counted (H1); budget notes at 50 and
+  80 % (was 85 %).

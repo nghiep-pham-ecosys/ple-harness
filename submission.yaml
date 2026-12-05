@@ -24,6 +24,7 @@ env:
   COMPACT_AT_TOKENS: "90000"
   # compaction cuts the prompt down to 60,000 tokens in one pass, so it holds for many calls
   COMPACT_TARGET_TOKENS: "60000"
-  # stop one task after 14 M input tokens in all: in dev run 2 every task above 13 M scored 0.28 or less and three
-  # used 60-68 M for 0; in run 3, 8 M stopped five calculation tasks before they wrote anything
-  TOKEN_BUDGET: "14000000"
+  # stop one task after 10 M input tokens in all, every model call counted (compaction notes calls included): in
+  # final run 1 every task above 12 M scored 0.275 or less, and with compaction that holds 10 M buys about the work
+  # 14.7 M did there (docs/design-2026-12-05.md, decision 4)
+  TOKEN_BUDGET: "10000000"
