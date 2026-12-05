@@ -221,7 +221,10 @@ class AgentCase(unittest.IsolatedAsyncioTestCase):
         mock.patch.object(serve, "client", self.client),
         mock.patch.object(sys, "stderr", self.stderr),
         mock.patch.object(serve, "TOKEN_BUDGET", 0),
+        # the agent's work folder, in place of /tmp/work
+        mock.patch.object(serve, "WORK", os.path.join(self.root, "work")),
     ]
+    self.work = os.path.join(self.root, "work")
     for p in self.patches:
       p.start()
 

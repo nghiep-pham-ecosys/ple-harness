@@ -22,8 +22,10 @@ message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
-`COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
-for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+`COMPACT_AT_TOKENS` (default `150000`), `COMPACT_TARGET_TOKENS` (default
+`60000`: compaction cuts the prompt down to it in one pass), `TOKEN_BUDGET`
+(default `0`, no limit) and `REASONING_EFFORT` (default `max` for Claude, GLM,
+GPT-6 and DeepSeek-V4, `high` for other models).
 """
 
 from __future__ import annotations
@@ -75,6 +77,29 @@ DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
+# Compaction cuts the prompt down to this many tokens in one pass (or to 2/3 of
+# the compaction threshold when that is lower), so it holds for many turns
+# instead of cutting one old result per turn.
+COMPACT_TARGET_TOKENS = int(os.environ.get("COMPACT_TARGET_TOKENS", "60000"))
+# old tool results and tool-call arguments longer than this many characters
+# are cut; a cut result keeps CUT_KEEP characters
+CUT_CHARS = 600
+CUT_KEEP = 400
+RESULT_CUT_MARK = (
+    "\n[... removed to save context; run the tool again if needed ...]"
+)
+ARGUMENT_CUT_MARK = " [... cut to save context ...]"
+# Assistant fields holding reasoning text. Only the newest assistant turn keeps
+# them; signatures (a tool call's extra fields such as Gemini's thought
+# signature, and Claude's thinking_blocks) stay on every kept turn.
+REASONING_FIELDS = ("reasoning_content", "reasoning")
+# The agent's work folder (system prompt): notes.md and checklist.md
+WORK = "/tmp/work"
+# characters of notes.md and checklist.md put in place of dropped turns
+NOTES_INSERT_CHARS = 6_000
+CHECKLIST_INSERT_CHARS = 3_000
+# the newest messages always kept when old turns are dropped
+KEEP_LAST_MESSAGES = 6
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -175,10 +200,11 @@ The task also offers its own tools, listed below by server. Call mcp_find to see
 to run it.
 {catalog}"""
 
-SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
-continue without them: what the task requires, what you found in the files, every file you created or changed (with \
-its path and state), the numbers and decisions so far, and what remains to do. Be specific. Keep /tmp/work/notes.md \
-and /tmp/work/checklist.md up to date and name them here; after this, read them instead of the original documents."""
+SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed, and /tmp/work/notes.md is \
+empty. Write the notes that let you continue without those turns: what the task requires, what you found in the \
+files, every file you created or changed (with its path and state), the numbers and decisions so far, and what \
+remains to do. Be specific. Your answer is saved as /tmp/work/notes.md: keep that file up to date from now on and \
+read it instead of the original documents."""
 
 
 def tool(
@@ -294,6 +320,53 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
       f"{text[:head]}\n[... {len(text) - limit} characters cut"
       f" ...]\n{text[-(limit - head):]}"
   )
+
+
+def message_chars(message: dict[str, Any]) -> int:
+  """Returns the JSON length of `message`, as `estimate_prompt_tokens` counts it.
+
+  Args:
+    message: One conversation message.
+
+  Returns:
+    Characters of the message's JSON, `output_items` left out.
+  """
+  return len(
+      json.dumps({k: v for k, v in message.items() if k != "output_items"})
+  )
+
+
+def short_arguments(text: str) -> str:
+  """Cuts a tool call's JSON arguments down, keeping them a valid JSON object.
+
+  Each string value (or the JSON of another value) keeps an equal share of
+  `CUT_KEEP` characters, and at least 80. Endpoints refuse a conversation with
+  malformed arguments, so the result is always a JSON object.
+
+  Args:
+    text: The call's arguments, a JSON string.
+
+  Returns:
+    The shortened arguments as a JSON string.
+  """
+  try:
+    args = json.loads(text or "{}")
+  except ValueError:
+    args = None
+  if not isinstance(args, dict):
+    return json.dumps(
+        {"cut": (text or "")[:CUT_KEEP] + ARGUMENT_CUT_MARK}, ensure_ascii=False
+    )
+  each = max(80, CUT_KEEP // max(1, len(args)))
+  out = {}
+  for key, value in args.items():
+    value_text = (
+        value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    )
+    out[key] = (
+        value_text[:each] + ARGUMENT_CUT_MARK if len(value_text) > each else value
+    )
+  return json.dumps(out, ensure_ascii=False)
 
 
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
@@ -828,6 +901,10 @@ class Agent:
     self.prompt_tokens = 0
     self.input_used = 0  # input tokens sent over the whole task (TOKEN_BUDGET)
     self.calls = 0  # model calls made, notes calls included
+    # prompt tokens the endpoint counts beyond the messages' estimate (tool
+    # definitions, chat template), from the last call
+    self.overhead = 0
+    self.notes_failed = False  # a failed notes call is never repeated
     self.budget_noted: set[float] = set()  # BUDGET_NOTES shares already shown
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
@@ -1324,6 +1401,14 @@ class Agent:
         min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
     )
 
+  def compact_target(self) -> int:
+    """Returns the prompt size, in tokens, that compaction cuts down to.
+
+    Returns:
+      `COMPACT_TARGET_TOKENS`, or 2/3 of `compact_at()` when that is lower.
+    """
+    return min(COMPACT_TARGET_TOKENS, self.compact_at() * 2 // 3)
+
   def estimate_prompt_tokens(
       self, messages: list[dict[str, Any]] | None = None
   ) -> int:
@@ -1509,7 +1594,10 @@ class Agent:
     Args:
       reply: Completed `Reply` from `stream()`.
     """
+    sent = self.estimate_prompt_tokens()
     self.prompt_tokens = await self.count(reply, self.messages)
+    if reply.usage is not None:
+      self.overhead = max(0, self.prompt_tokens - sent)
 
   async def count(
       self, reply: Reply, sent: list[dict[str, Any]], kind: str = "call"
@@ -1737,94 +1825,283 @@ class Agent:
     return [m for m in self.messages[last:] if m["role"] == "tool"]
 
   async def compact(self, force: bool = False) -> bool:
-    """Compacts conversation history without modifying unread tool results.
+    """Cuts the prompt down to `compact_target()` in one pass.
 
-    First truncates older read tool outputs (keeping `KEEP_RECENT_RESULTS`
-    unless `force` is `True`). If that is insufficient, summarizes older turns
-    via a model call. Claude's thinking blocks stay on the kept turns: a block's
-    signature does not depend on the turns before it, and Claude refuses a tool
-    loop whose newest turn lost its block.
+    In order, stopping once the prompt fits: (1) drop reasoning text from
+    every assistant turn but the newest (signature fields stay); (2) cut old
+    tool results and old tool-call arguments over `CUT_CHARS` characters,
+    oldest first, outside the `KEEP_RECENT_RESULTS` newest results; (3) drop
+    the oldest turns and put `/tmp/work/notes.md` and `checklist.md` in their
+    place (one notes call writes notes.md when it is empty; a failed notes
+    call is never repeated); (4) cut the newest read results too. Unread tool
+    results are never changed (`cut_unread` handles them). A log line gives
+    the prompt size per field afterwards.
 
     Args:
-      force: Whether compaction was triggered by a context-full error.
+      force: Whether compaction was triggered by a context-full error; then
+        the endpoint's own count of the prompt wins when it is larger.
 
     Returns:
-      `True` if any tool results were truncated or turns were summarized.
+      `True` if the conversation changed.
+    """
+    target = self.compact_target()
+    estimate = self.estimate_prompt_tokens()
+    # with `force`, the endpoint's count beyond the estimate and the overhead
+    extra = (
+        max(0, self.prompt_tokens - estimate - self.overhead) if force else 0
+    )
+    before = estimate + self.overhead + extra
+    # what the messages themselves may hold
+    limit = max(target // 4, target - self.overhead - extra)
+    changed = self.drop_old_reasoning()
+    if self.estimate_prompt_tokens() > limit:
+      changed = self.cut_old(limit) or changed
+    if self.estimate_prompt_tokens() > limit:
+      changed = await self.drop_turns(limit) or changed
+    if self.estimate_prompt_tokens() > limit:
+      changed = self.cut_old(limit, recent=True) or changed
+    self.prompt_tokens = self.estimate_prompt_tokens() + self.overhead + extra
+    fields = ", ".join(f"{k} {v}" for k, v in self.prompt_fields().items())
+    line = (
+        f"context: compacted {before} -> {self.prompt_tokens} tokens (target"
+        f" {target}); {fields}, overhead {self.overhead + extra}"
+    )
+    print(line, file=sys.stderr, flush=True)
+    await self.session.log(line)
+    return changed
+
+  def drop_old_reasoning(self) -> bool:
+    """Removes reasoning text from every assistant turn but the newest.
+
+    Returns:
+      `True` if any field was removed.
+    """
+    turns = [m for m in self.messages if m["role"] == "assistant"]
+    changed = False
+    for m in turns[:-1]:
+      for key in REASONING_FIELDS:
+        if key in m:
+          del m[key]
+          changed = True
+    return changed
+
+  def cut_old(self, limit: int, recent: bool = False) -> bool:
+    """Cuts read tool results and tool-call arguments, oldest first.
+
+    Args:
+      limit: Stop once the messages' estimate is at or below this many tokens.
+      recent: Whether to go past the `KEEP_RECENT_RESULTS` newest results, up
+        to the newest assistant turn.
+
+    Returns:
+      `True` if anything was cut.
     """
     unread = {id(m) for m in self.unread()}
-    results = [
-        (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
-    ]
-    # with `force`, the endpoint's own count of the prompt wins when it is
-    # larger: the estimate can run low
-    cuts, size = [], max(
-        self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
+    roles = [m["role"] for m in self.messages]
+    newest = max(
+        (n for n, r in enumerate(roles) if r == "assistant"), default=0
     )
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
-      if force and self.context_window and size <= self.compact_at():
+    results = [n for n, r in enumerate(roles) if r == "tool"]
+    if recent:
+      end = newest
+    elif len(results) > KEEP_RECENT_RESULTS:
+      # the turn that asked for the oldest kept result stays whole
+      kept = results[-KEEP_RECENT_RESULTS]
+      end = max(
+          (n for n in range(kept) if roles[n] == "assistant"), default=kept
+      )
+    else:
+      end = 0
+    size, cuts = self.estimate_prompt_tokens() * 4, 0
+    for n in range(2, end):
+      if size <= limit * 4:
         break
-      if len(m["content"]) > 600 and id(m) not in unread:
-        size -= (len(m["content"]) - 400) // 4
-        m["content"] = (
-            m["content"][:400]
-            + "\n[... removed to save context; run the tool again if needed"
-            " ...]"
-        )
-        cuts.append(n)
-    if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
-      self.prompt_tokens = self.estimate_prompt_tokens()
-      if (
-          not force
-          or not self.context_window
-          or self.prompt_tokens <= self.compact_at()
-      ):
-        return True
-    cut = len(self.messages) - 6
-    # the kept turns must not start with tool results whose call was replaced by
-    # the notes
-    while cut > 3 and self.messages[cut]["role"] == "tool":
-      cut -= 1
-    if cut < 10:  # too few turns to be worth a notes call
-      return bool(cuts)
-    asked = self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}]
+      m = self.messages[n]
+      before = message_chars(m)
+      if m["role"] == "tool":
+        if id(m) in unread or len(m.get("content") or "") <= CUT_CHARS:
+          continue
+        m["content"] = m["content"][:CUT_KEEP] + RESULT_CUT_MARK
+      elif m["role"] == "assistant":
+        for c in m.get("tool_calls") or []:
+          function = c.get("function") or {}
+          arguments = function.get("arguments") or ""
+          if len(arguments) > CUT_CHARS:
+            short = short_arguments(arguments)
+            if len(short) < len(arguments):
+              function["arguments"] = short
+      after = message_chars(m)
+      if after < before:
+        cuts += 1
+        size -= before - after
+    return cuts > 0
+
+  async def read_work(self, name: str) -> str:
+    """Reads a file of the work folder, or "" if it is missing or unreadable.
+
+    Args:
+      name: File name under `WORK`.
+
+    Returns:
+      The file's text.
+    """
     try:
-      notes = await self.stream(asked, "none", self.finish_margin)
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
-      await self.session.log(
-          f"context: notes failed ({str(exc)[:200] or 'out of time'})"
+      data = await self.session.read_file(f"{WORK}/{name}")
+    except (taskbridge.TaskError, OSError, RuntimeError, ValueError):
+      return ""
+    return data.decode("utf-8", "replace")
+
+  async def drop_turns(self, limit: int) -> bool:
+    """Drops the oldest turns and puts notes.md and checklist.md in their place.
+
+    Drops as few turns as fit the messages within `limit` tokens, keeping the
+    system prompt, the task and at least the `KEEP_LAST_MESSAGES` newest
+    messages. When notes.md is empty, one notes call on the dropped turns
+    writes it, unless a notes call failed before.
+
+    Args:
+      limit: Token size the messages should fit in.
+
+    Returns:
+      `True` if turns were dropped.
+    """
+    last = len(self.messages) - KEEP_LAST_MESSAGES
+    # the kept turns must not start with tool results whose call was dropped
+    while last > 2 and self.messages[last]["role"] == "tool":
+      last -= 1
+    if last <= 2:
+      return False
+    sizes = [message_chars(m) for m in self.messages]
+    room = sum(sizes[:2]) + NOTES_INSERT_CHARS + CHECKLIST_INSERT_CHARS + 600
+    rest, cut = sum(sizes[2:]), last
+    for n in range(2, last):
+      if self.messages[n]["role"] != "tool" and room + rest <= limit * 4:
+        cut = n
+        break
+      rest -= sizes[n]
+    if cut <= 2:
+      return False
+    notes = await self.read_work("notes.md")
+    if not notes.strip() and not self.notes_failed:
+      notes = await self.write_notes(cut)
+    checklist = await self.read_work("checklist.md")
+    text = "Earlier turns were removed to save context.\n\n"
+    if notes.strip():
+      text += (
+          f"Your notes ({WORK}/notes.md):\n{clip(notes, NOTES_INSERT_CHARS)}\n\n"
       )
-      return bool(cuts)
-    if notes.usage is not None or notes.finish is not None:
-      await self.count(notes, asked, "notes")
-    if notes.finish is None:
-      await self.session.log(
-          "context: the notes were cut short, so the turns are kept"
+    else:
+      text += (
+          f"{WORK}/notes.md is empty: write the facts, numbers, decisions and"
+          " file states you need there now.\n\n"
       )
-      return bool(cuts)
-    text = visible(notes.text)
-    if not text:
-      await self.session.log(
-          "context: the notes came back empty, so the turns are kept"
+    if checklist.strip():
+      text += (
+          f"Your checklist ({WORK}/checklist.md):\n"
+          f"{clip(checklist, CHECKLIST_INSERT_CHARS)}\n\n"
       )
-      return bool(cuts)
-    if notes.finish == "length":
-      text += "\n[the notes were cut off at the output limit]"
+    text += "Read these files rather than the original documents."
     self.messages = (
         self.messages[:2]
-        + [{
-            "role": "user",
-            "content": (
-                "Your notes on the work so far (earlier "
-                "turns were removed to save context):\n"
-                + text
-            ),
-        }]
+        + [{"role": "user", "content": text}]
         + self.messages[cut:]
     )
-    await self.session.log(f"context: replaced {cut - 2} messages with notes")
-    self.prompt_tokens = self.estimate_prompt_tokens()
+    await self.session.log(f"context: dropped {cut - 2} old messages")
     return True
+
+  async def write_notes(self, cut: int) -> str:
+    """Asks the model for notes on `self.messages[:cut]` and saves notes.md.
+
+    Called only when notes.md is empty. A failed call sets `notes_failed`, so
+    it is never made again.
+
+    Args:
+      cut: Index of the first message kept.
+
+    Returns:
+      The notes, or "" if the call failed.
+    """
+    asked = self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}]
+    notes, why = None, ""
+    try:
+      notes = await self.stream(asked, "none", self.finish_margin)
+    except (openai.OpenAIError, asyncio.TimeoutError) as exc:
+      why = str(exc)[:200] or "out of time"
+    if notes is not None and (
+        notes.usage is not None or notes.finish is not None
+    ):
+      await self.count(notes, asked, "notes")
+    text = visible(notes.text) if notes is not None and notes.finish else ""
+    if not text:
+      self.notes_failed = True
+      await self.session.log(
+          f"context: the notes call failed ({why or 'empty or cut short'});"
+          " it is not repeated"
+      )
+      return ""
+    if notes.finish == "length":
+      text += "\n[the notes were cut off at the output limit]"
+    try:
+      await self.session.write_file(f"{WORK}/notes.md", text + "\n")
+    except (taskbridge.TaskError, OSError, RuntimeError, ValueError) as exc:
+      await self.session.log(f"context: notes.md not written ({exc})")
+    return text
+
+  def prompt_fields(self) -> dict[str, int]:
+    """Estimates the prompt's tokens per field, for the compaction log line.
+
+    Returns:
+      Tokens (characters / 4) of the system prompt, the task, other user
+      messages, assistant text, tool-call arguments, reasoning, other
+      assistant fields (signatures and provider fields), and tool results.
+    """
+    f = dict.fromkeys(
+        (
+            "system",
+            "task",
+            "user",
+            "text",
+            "arguments",
+            "reasoning",
+            "extra",
+            "results",
+        ),
+        0,
+    )
+    for n, m in enumerate(self.messages):
+      role, content = m["role"], m.get("content")
+      if n == 0 and role == "system":
+        f["system"] += len(str(content or ""))
+      elif n == 1:
+        f["task"] += len(str(content or ""))
+      elif role == "tool":
+        f["results"] += len(str(content or ""))
+      elif role != "assistant":
+        f["user"] += len(str(content or ""))
+      else:
+        f["text"] += len(content) if isinstance(content, str) else 0
+        for key in REASONING_FIELDS:
+          if m.get(key):
+            f["reasoning"] += len(json.dumps(m[key]))
+        calls = m.get("tool_calls") or []
+        for c in calls:
+          function = c.get("function") or {}
+          f["arguments"] += len(function.get("arguments") or "")
+          more = {k: v for k, v in c.items() if k not in CALL_FIELDS}
+          more.update(
+              {k: v for k, v in function.items() if k not in FUNCTION_FIELDS}
+          )
+          if more:
+            f["extra"] += len(json.dumps(more))
+        more = {
+            k: v
+            for k, v in m.items()
+            if k not in ("role", "content", "tool_calls", "output_items")
+            and k not in REASONING_FIELDS
+        }
+        if more:
+          f["extra"] += len(json.dumps(more))
+    return {k: v // 4 for k, v in f.items()}
 
   def cut_unread(self) -> bool:
     """Truncates unread tool results as a last resort when context is full.

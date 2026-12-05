@@ -50,3 +50,7 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
 
 - H1: every model call counts toward `TOKEN_BUDGET`, compaction notes calls included; each prints a `serve.log` line
   `model call: N in / C cached / M out tokens (call|notes K, used U of B)`.
+- H2: compaction cuts the prompt to `COMPACT_TARGET_TOKENS` (60,000) in one pass: reasoning text only on the newest
+  assistant turn (signature fields kept), old results and old tool-call arguments over 600 characters cut, then the
+  oldest turns dropped for `notes.md` + `checklist.md`; one notes call only when `notes.md` is empty, never repeated
+  after a failure; a `context: compacted` line gives the prompt size per field.
