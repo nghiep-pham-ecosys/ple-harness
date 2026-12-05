@@ -225,6 +225,8 @@ class AgentCase(unittest.IsolatedAsyncioTestCase):
         mock.patch.object(serve, "DELIVERABLE_CHECK", False),
         # off unless a test turns it on (test_phases)
         mock.patch.object(serve, "PHASE_SHARES", None),
+        # off unless a test turns it on (test_review)
+        mock.patch.object(serve, "REVIEW_PASS", False),
         # the agent's work folder, in place of /tmp/work
         mock.patch.object(serve, "WORK", os.path.join(self.root, "work")),
     ]
