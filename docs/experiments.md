@@ -85,3 +85,12 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
   problem) with stdlib python3 in the task container, and changed since the first version a probe saw (when that was
   25 or more calls ago; a template left as given counts). Problems go back to the model once as a user message; the
   next answer ends the run. Checklist deliverables also join the H4 checkpoints (30 at most in all).
+- I4 (ple-harness#14): `PHASE_BUDGETS` (off by default in `serve.py`; set in `submission.yaml` with `TOKEN_BUDGET`)
+  splits the budget into understand 10 %, checklist 5 %, draft 12 %, compute 43 %, verify 12 % and package 18 %;
+  unspent share passes on, so a phase ends at 10, 15, 27, 70, 82 and 100 % of the counted budget. The phase moves
+  forward from tool activity (writing checklist.md; writing a deliverable or package.py; then running code, a work
+  file or a task tool; then reading checklist.md or a check script; then package.py or a zip) and, before an early
+  phase is called spent, from one probe for checklist.md, package.py and new deliverables. When the phase's end
+  passes, one note names the phase the budget reached and what to do there (5 notes at most per task); a turn that
+  already got an H4, H5 or H6 note holds the phase note back to the next turn. A `phase:` line in `serve.log` marks
+  each change with the call and tokens used, so a dev run gives tokens per phase.
