@@ -124,3 +124,20 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
 - Score: points per M input tokens equal (0.0294 vs 0.0295). landscape-sheet-revision fell 0.922 → 0.390 on the
   judge-graded rubric; it moved 0.571 → 0.922 between run 2 and final1, so single-run noise is the first suspect.
 - Cost: about 0.45 M VND at 13,000 VND per M *(verify on the Console after ~24 h)*.
+
+## 2026-12-05 dev run B2 (option B, effort medium)
+
+- As B1 with `REASONING_EFFORT` medium (set in the VM copy of `submission.yaml`). Run 06:43-07:36 UTC.
+
+| Task | B2 score | B2 input M | B2 calls | max prompt k | B1 score | B1 input M |
+|---|---|---|---|---|---|---|
+| cooling-water-flush-plan | 0.169 | 3.5 | 82 | 93 | 0.192 | 8.2 |
+| data-hall-device-takeoff | 0.174 | 8.7 | 175 | 91 | 0.000 | 10.2 |
+| fire-solve-convergence | 0.380 | 2.2 | 50 | 93 | 0.310 | 4.8 |
+| landscape-sheet-revision | 0.805 | 3.7 | 73 | 103 | 0.390 | 2.5 |
+| wind-diaphragm-shear | 0.098 | 8.8 | 181 | 94 | 0.122 | 8.8 |
+| **Total** | **1.627** | **26.9** | | | **1.014** | **34.5** |
+
+- Points per M input tokens 0.0605 (B2) against 0.0294 (B1) and 0.0295 (final1, same tasks); output tokens 481 k
+  against 621 k. landscape back to 0.805 (the B1 drop was judge noise); device-takeoff scores for the first time.
+- Decision: run C uses effort medium (committed in `submission.yaml`).
