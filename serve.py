@@ -71,7 +71,7 @@ TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "0"))
 BUDGET_NOTES = (
     (0.5, "[Half of your model budget is used. Make sure every deliverable already exists in its final place and"
           " format, even if rough.]"),
-    (0.85, "[Most of your model budget is used. Stop new analysis: update and package every deliverable now"
+    (0.8, "[Most of your model budget is used. Stop new analysis: update and package every deliverable now"
            " (for example the required zip), check it against /tmp/work/checklist.md, then finish.]"),
 )
 TOOL_RESULT_CHARS = 30_000
