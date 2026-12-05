@@ -28,10 +28,13 @@ Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 GPT-6 and DeepSeek-V4, `high` for other models), `VIEW_IMAGE` (default `0`;
 `1` adds the `view_image` tool, which shows the model a PNG or JPEG as image
 input, for models and endpoints that take images), `VIEW_IMAGE_MAX_SIDE`
-(default `1568`: the longest side, in pixels, of an image sent) and `READ_DOC`
+(default `1568`: the longest side, in pixels, of an image sent), `READ_DOC`
 (default `0`; `1` adds the `read_doc` tool, which converts a PDF, spreadsheet,
 Word file or CSV to text once, caches it under `/tmp/work/docs/` and returns
-the pages or lines asked for).
+the pages or lines asked for) and `DELIVERABLE_CHECK` (default `1`: before the
+model may finish, the harness checks once that each deliverable the task or
+`/tmp/work/checklist.md` names exists, opens as its format and changed after
+its first draft, and returns the problems to the model; `0` turns it off).
 """
 
 from __future__ import annotations
@@ -455,6 +458,131 @@ PATH_RE = re.compile(
     r"(?<![\w/.-])((?:/|\.\.?/)?(?:[\w.-]+/)*[\w-][\w.-]*\.([A-Za-z][A-Za-z0-9]{0,5}))"
     r"(?![\w/])"
 )
+# Deliverable check (DELIVERABLE_CHECK, on by default): before the agent may
+# finish, the harness checks each deliverable the task or WORK/checklist.md
+# names: it exists, opens as its format (CHECK_SCRIPT, run with python3 in the
+# task container) and changed after the first version the harness saw (when
+# that was STALE_CALLS or more calls ago). Problems go back to the model once.
+# A file the checklist names is a deliverable when it sits in an output-like
+# folder, or when DELIVER_WORDS come before it on its line or in its section
+# heading and it is missing or was written after the start; files under WORK
+# never are. Checklist deliverables also join the H4 package checkpoints.
+DELIVERABLE_CHECK = os.environ.get(
+    "DELIVERABLE_CHECK", "1"
+).strip().lower() in ("1", "true", "yes", "on")
+MAX_DELIVERABLES = 30  # task and checklist deliverables together
+CHECK_TIMEOUT_SEC = 120
+CHECK_SCRIPT = r"""
+import csv, io, json, os, sys, zipfile
+
+OFFICE = {"xlsx": "xl/workbook.xml", "xlsm": "xl/workbook.xml",
+          "docx": "word/document.xml", "pptx": "ppt/presentation.xml"}
+TEXTS = ("csv", "tsv", "json", "jsonl")
+TEXT_BYTES = 200 << 20  # larger JSON is not parsed
+csv.field_size_limit(1 << 30)
+
+
+def kind(name):
+  base = name.rsplit("/", 1)[-1]
+  return base.rsplit(".", 1)[-1].lower() if "." in base else ""
+
+
+def table(data, ext):
+  rows = 0
+  try:
+    text = data[:1 << 20].decode("utf-8-sig", "replace")
+    for row in csv.reader(io.StringIO(text), delimiter="\t" if ext == "tsv" else ","):
+      if any(c.strip() for c in row):
+        rows += 1
+        if rows > 1:
+          return ""
+  except csv.Error as exc:
+    return "does not parse as %s (%s)" % (ext.upper(), exc)
+  return "has a header row only (no data rows)" if rows else "has no rows"
+
+
+def text_doc(data, ext):
+  if not data.strip():
+    return "holds only blank space"
+  if ext in ("csv", "tsv"):
+    return table(data, ext)
+  try:
+    if ext == "json":
+      json.loads(data.decode("utf-8-sig"))
+    else:
+      for n, line in enumerate(data.decode("utf-8-sig").splitlines(), 1):
+        if line.strip():
+          try:
+            json.loads(line)
+          except ValueError as exc:
+            return "line %d is not valid JSON (%s)" % (n, exc)
+  except ValueError as exc:
+    return "is not valid JSON (%s)" % exc
+  return ""
+
+
+def zipped(path, ext):
+  with zipfile.ZipFile(path) as z:
+    bad = z.testzip()
+    if bad:
+      return "is a damaged zip (bad member %s)" % bad
+    infos = [i for i in z.infolist() if not i.is_dir()]
+    if ext in OFFICE:
+      if OFFICE[ext] not in {i.filename for i in infos}:
+        return "is a zip but not a valid %s (no %s)" % (ext, OFFICE[ext])
+      return ""
+    if not infos:
+      return "is a zip with no files in it"
+    out = []
+    for i in infos:
+      if not i.file_size:
+        out.append("%s is empty" % i.filename)
+      elif kind(i.filename) in TEXTS and i.file_size <= TEXT_BYTES:
+        problem = text_doc(z.read(i), kind(i.filename))
+        if problem:
+          out.append("%s %s" % (i.filename, problem))
+    if out:
+      more = " and %d more" % (len(out) - 5) if len(out) > 5 else ""
+      return "holds files that look unfinished: " + "; ".join(out[:5]) + more
+  return ""
+
+
+def pdf(path):
+  with open(path, "rb") as fh:
+    head = fh.read(1024)
+    fh.seek(0, 2)
+    fh.seek(max(0, fh.tell() - 2048))
+    tail = fh.read()
+  if b"%PDF-" not in head:
+    return "is not a PDF (no %PDF- header)"
+  if b"%%EOF" not in tail:
+    return "is not a complete PDF (no %%EOF at the end)"
+  return ""
+
+
+def check(path):
+  ext = kind(path)
+  try:
+    size = os.path.getsize(path)
+  except OSError:
+    return "is missing"
+  if not size:
+    return "is empty (0 bytes)"
+  try:
+    if ext == "zip" or ext in OFFICE:
+      return zipped(path, ext)
+    if ext == "pdf":
+      return pdf(path)
+    if ext in TEXTS and size <= TEXT_BYTES:
+      with open(path, "rb") as fh:
+        return text_doc(fh.read(), ext)
+  except Exception as exc:  # any failure to open is the finding
+    return "does not open as %s (%s: %s)" % (ext, type(exc).__name__, exc)
+  return ""
+
+
+print(json.dumps({p: check(p) for p in json.loads(sys.argv[1])}))
+"""
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -931,17 +1059,62 @@ def named_files(instruction: str, workdir: str) -> list[tuple[str, bool]]:
     mention.
   """
   found: dict[str, bool] = {}
-  for m in PATH_RE.finditer(instruction):
-    if m.group(2).lower() not in FILE_EXTENSIONS:
-      continue
-    path = m.group(1)
-    path = posixpath.normpath(
-        path if path.startswith("/") else posixpath.join(workdir, path)
-    )
-    before = instruction[max(0, m.start() - 100):m.start()]
+  for start, path in mentions(instruction, workdir):
+    before = instruction[max(0, start - 100):start]
     asked = bool(DELIVER_WORDS.search(before))
     found[path] = found.get(path, False) or asked
   return list(found.items())[:20]
+
+
+def mentions(text: str, workdir: str) -> list[tuple[int, str]]:
+  """Returns `(offset, absolute path)` of each file path with a known extension.
+
+  Args:
+    text: Text that names files.
+    workdir: The folder relative paths start from.
+  """
+  out = []
+  for m in PATH_RE.finditer(text):
+    if m.group(2).lower() not in FILE_EXTENSIONS:
+      continue
+    path = m.group(1)
+    out.append((
+        m.start(),
+        posixpath.normpath(
+            path if path.startswith("/") else posixpath.join(workdir, path)
+        ),
+    ))
+  return out
+
+
+def checklist_files(text: str, workdir: str) -> list[tuple[str, bool]]:
+  """Finds the files a checklist names, with whether it asks to make them.
+
+  A checklist lists deliverables under a heading ("## Deliverables",
+  "Outputs:"), so a path is asked for when one of `DELIVER_WORDS` comes before
+  it on its line or in the heading of its section (a line that starts with `#`,
+  or ends with `:` and names no file).
+
+  Args:
+    text: The checklist text.
+    workdir: The folder relative paths start from.
+
+  Returns:
+    `(absolute path, asked)` pairs in order of first mention.
+  """
+  found: dict[str, bool] = {}
+  section = ""
+  for line in text.splitlines():
+    named = mentions(line, workdir)
+    for start, path in named:
+      asked = bool(
+          DELIVER_WORDS.search(line[:start]) or DELIVER_WORDS.search(section)
+      )
+      found[path] = found.get(path, False) or asked
+    stripped = line.strip()
+    if stripped.startswith("#") or (stripped.endswith(":") and not named):
+      section = stripped
+  return list(found.items())
 
 
 def in_output_dir(path: str) -> bool:
@@ -1500,6 +1673,10 @@ class Agent:
     self.call_times: list[float] = []  # time.time() of each counted call
     self.deliverables: list[str] = []  # files the task asks for (paths)
     self.package_noted: set[float] = set()  # PACKAGE_SHARES already checked
+    # per deliverable, (modification time, self.calls) when a probe first
+    # found it: its first draft as far as the harness knows
+    self.drafts: dict[str, tuple[int, int]] = {}
+    self.final_checked = False  # the deliverable check runs once
     self.last_write_call = 0  # self.calls when a watched file was last written
     self.budget_noted: set[float] = set()  # BUDGET_NOTES shares already shown
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
@@ -1607,6 +1784,12 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          note = await self.deliverable_check()
+          if note:
+            # once: the next answer without a tool call ends the run
+            nudges = 0
+            self.messages.append({"role": "user", "content": note})
+            continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -3006,8 +3189,154 @@ class Agent:
         for p, asked in named
         if in_output_dir(p) or (asked and found and existing[p] is None)
     ]
+    if found:
+      self.remember(existing)
     if self.deliverables:
       await self.session.log(f"deliverables: {', '.join(self.deliverables)}")
+
+  def remember(self, mtimes: dict[str, Any]) -> None:
+    """Records each deliverable's first modification time a probe found."""
+    for p in self.deliverables:
+      if mtimes.get(p) is not None and p not in self.drafts:
+        self.drafts[p] = (mtimes[p], self.calls)
+
+  async def checklist_candidates(self) -> list[tuple[str, bool]]:
+    """Returns the files checklist.md names that are not yet deliverables.
+
+    Returns:
+      `(path, asked)` pairs from `checklist_files`, without files under
+      `WORK`, or `[]` when `DELIVERABLE_CHECK` is off.
+    """
+    if not DELIVERABLE_CHECK:
+      return []
+    text = await self.read_work("checklist.md")
+    work = WORK.rstrip("/") + "/"
+    return [
+        (p, asked)
+        for p, asked in checklist_files(text, self.session.workdir)
+        if not p.startswith(work) and p not in self.deliverables
+    ]
+
+  async def adopt(
+      self, candidates: list[tuple[str, bool]], found: dict[str, Any]
+  ) -> None:
+    """Adds the checklist files that are deliverables to `deliverables`.
+
+    Args:
+      candidates: `(path, asked)` pairs from `checklist_candidates`.
+      found: A `probe` result that holds the candidates' modification times.
+    """
+    start = self.started + found["offset"]
+    added = [
+        p
+        for p, asked in candidates
+        if in_output_dir(p)
+        or (
+            asked
+            and (found["mtimes"][p] is None or found["mtimes"][p] >= start - 1)
+        )
+    ][: max(0, MAX_DELIVERABLES - len(self.deliverables))]
+    if added:
+      self.deliverables += added
+      await self.session.log(f"checklist deliverables: {', '.join(added)}")
+
+  async def check_formats(self, paths: list[str]) -> dict[str, str]:
+    """Opens each file as its format in the task container (`CHECK_SCRIPT`).
+
+    Args:
+      paths: Existing files to check.
+
+    Returns:
+      `{path: problem}` for each file with a problem; `{}` when the check
+      could not run (no python3, for example).
+    """
+    if not paths:
+      return {}
+    timeout = CHECK_TIMEOUT_SEC
+    left = self.session.time_left()
+    if left is not None:
+      timeout = min(timeout, max(1, int(left - self.finish_margin)))
+    q = shlex.quote
+    command = f"python3 -c {q(CHECK_SCRIPT)} {q(json.dumps(paths))}"
+    try:
+      result = await self.session.exec(command, timeout)
+    except (taskbridge.TaskError, OSError, RuntimeError, ValueError) as exc:
+      await self.session.log(f"format check failed: {exc}")
+      return {}
+    output = str(result.get("output") or "").strip()
+    try:
+      found = json.loads(output.splitlines()[-1]) if output else None
+    except ValueError:
+      found = None
+    if result.get("exit_code") != 0 or not isinstance(found, dict):
+      await self.session.log(f"format check failed: {output[-300:]}")
+      return {}
+    return {p: str(v) for p, v in found.items() if v and p in paths}
+
+  async def deliverable_check(self) -> str:
+    """Returns the note that lists deliverable problems, once per task.
+
+    Called when the model answers without a tool call. Each deliverable the
+    task or checklist.md names must exist, open as its format, and have
+    changed since the first version a probe found, when that was
+    `STALE_CALLS` or more calls ago.
+
+    Returns:
+      The note, or "" when all is well, the check is off or already ran.
+    """
+    if not DELIVERABLE_CHECK or self.final_checked:
+      return ""
+    self.final_checked = True
+    candidates = await self.checklist_candidates()
+    found = await self.probe(self.deliverables + [p for p, _ in candidates])
+    if found is None:
+      return ""
+    await self.adopt(candidates, found)
+    if not self.deliverables:
+      return ""
+    mtimes = found["mtimes"]
+    formats = await self.check_formats(
+        [p for p in self.deliverables if mtimes[p] is not None]
+    )
+    problems = []
+    for p in self.deliverables:
+      if mtimes[p] is None:
+        problems.append(f"{p} is missing")
+        continue
+      if p in formats:
+        problems.append(f"{p} {formats[p]}")
+      draft = self.drafts.get(p)
+      if (
+          draft
+          and draft[0] == mtimes[p]
+          and self.calls - draft[1] >= STALE_CALLS
+      ):
+        problems.append(
+            f"{p} is unchanged since "
+            + (
+                "the start of the task"
+                if draft[1] == 0
+                else f"the harness first saw it, at model call {draft[1]}"
+                f" of {self.calls}"
+            )
+        )
+    line = (
+        f"deliverable check: {len(self.deliverables)} files,"
+        f" {len(problems)} problems"
+    )
+    print(line, file=sys.stderr, flush=True)
+    await self.session.log(line + "".join(f"\n  {p}" for p in problems))
+    if not problems:
+      return ""
+    listed = "\n".join(f"- {p}" for p in problems)
+    return (
+        "[Deliverable check before you finish: the harness found these"
+        f" problems with the files the task or {WORK}/checklist.md names:\n"
+        f"{listed}\nFix them now: run python3 {WORK}/{PACKAGE_SCRIPT} (or"
+        " rebuild the files), open each deliverable again, then answer with"
+        " your summary. If a file is right as it is, or is not a deliverable,"
+        " say why in the summary. This check runs only once.]"
+    )
 
   async def package_check(self, share: float) -> str:
     """Returns a package checkpoint note, or "" when the package is current.
@@ -3021,9 +3350,14 @@ class Agent:
       known) when package.py does not exist.
     """
     script = f"{WORK}/{PACKAGE_SCRIPT}"
-    found = await self.probe(self.deliverables + [script])
+    candidates = await self.checklist_candidates()
+    found = await self.probe(
+        self.deliverables + [p for p, _ in candidates] + [script]
+    )
     if found is None:
       return ""
+    await self.adopt(candidates, found)
+    self.remember(found["mtimes"])
     mtimes = found["mtimes"]
     since = (
         self.call_times[-STALE_CALLS]
