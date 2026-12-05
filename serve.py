@@ -31,6 +31,7 @@ GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import os
 import posixpath
@@ -113,6 +114,10 @@ NOTES_SHOW_CHARS = 3_000
 PACKAGE_SHARES = (0.3, 0.5, 0.8)
 STALE_CALLS = 25
 PACKAGE_SCRIPT = "package.py"
+# After this many model calls with no file written under /tmp/work/ or a
+# deliverable's folder, a note asks the model to record what blocks it,
+# package and change approach.
+NO_PROGRESS_CALLS = 20
 # A file the task names is a deliverable when it sits in a folder with one of
 # these names, or when it does not exist at the start and one of
 # DELIVER_WORDS comes shortly before it.
@@ -986,6 +991,7 @@ class Agent:
     self.call_times: list[float] = []  # time.time() of each counted call
     self.deliverables: list[str] = []  # files the task asks for (paths)
     self.package_noted: set[float] = set()  # PACKAGE_SHARES already checked
+    self.last_write_call = 0  # self.calls when a watched file was last written
     self.budget_noted: set[float] = set()  # BUDGET_NOTES shares already shown
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
@@ -1088,6 +1094,13 @@ class Agent:
             if isinstance(args, dict)
             else args
         )
+        if (
+            call["name"] in ("write_file", "edit_file")
+            and isinstance(args, dict)
+            and not result.startswith("error")
+            and self.watched(self.path(str(args.get("path", ""))))
+        ):
+          self.last_write_call = self.calls
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"
@@ -1109,6 +1122,10 @@ class Agent:
       if due:
         self.package_noted |= due
         note = await self.package_check(max(due))
+        if note:
+          self.messages[-1]["content"] += "\n" + note
+      if self.calls - self.last_write_call >= NO_PROGRESS_CALLS:
+        note = await self.progress_check()
         if note:
           self.messages[-1]["content"] += "\n" + note
       if self.prompt_tokens > self.compact_at():
@@ -2172,6 +2189,52 @@ class Agent:
         " one script, safe to run again, that rebuilds every deliverable in its"
         " final place and format from your work files), check the result"
         f" against {WORK}/checklist.md, then go on.]"
+    )
+
+  def watch_dirs(self) -> list[str]:
+    """Returns the folders whose writes count as progress.
+
+    Returns:
+      `WORK` and the folder of each deliverable.
+    """
+    return sorted({WORK} | {posixpath.dirname(p) for p in self.deliverables})
+
+  def watched(self, path: str) -> bool:
+    """Returns whether a write to `path` counts as progress."""
+    path = posixpath.normpath(path)
+    return any(path.startswith(d.rstrip("/") + "/") for d in self.watch_dirs())
+
+  async def progress_check(self) -> str:
+    """Returns a no-progress note, or "" when a watched file changed lately.
+
+    Called once `NO_PROGRESS_CALLS` calls passed with no write_file or
+    edit_file to a watched folder. Files written by commands count too: the
+    newest modification time under the watched folders gives the call after
+    which it happened. After a note, the count starts again.
+
+    Returns:
+      The note, or "".
+    """
+    found = await self.probe([], self.watch_dirs())
+    if found is None:
+      self.last_write_call = self.calls
+      return ""
+    if found["newest"] is not None:
+      # calls made up to the newest write, with a second of slack: container
+      # modification times are whole seconds
+      written = found["newest"] - found["offset"] + 1
+      self.last_write_call = max(
+          self.last_write_call, bisect.bisect_right(self.call_times, written)
+      )
+    if self.calls - self.last_write_call < NO_PROGRESS_CALLS:
+      return ""
+    self.last_write_call = self.calls
+    return (
+        f"[No progress: your last {NO_PROGRESS_CALLS} model calls wrote nothing"
+        f" under {WORK}/ or the deliverables' folder. Record in"
+        f" {WORK}/notes.md what you tried and what blocks you, run python3"
+        f" {WORK}/{PACKAGE_SCRIPT} so the deliverables hold your best result,"
+        " then change your approach, or finish if the work is done.]"
     )
 
   async def notes_check(self) -> str:
