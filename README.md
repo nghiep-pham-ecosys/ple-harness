@@ -30,6 +30,9 @@ uv run python -m kit check ../ple-harness
 uv run python eval/run.py ../ple-harness
 ```
 
+Harness settings are environment variables set in `submission.yaml` (`COMPACT_AT_TOKENS`,
+`COMPACT_TARGET_TOKENS`, `TOKEN_BUDGET`); the `serve.py` docstring lists them all.
+
 Unit tests need the packages in `requirements.txt` and call no model:
 
 ```bash
