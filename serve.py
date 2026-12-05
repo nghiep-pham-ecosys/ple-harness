@@ -27,8 +27,11 @@ Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 (default `0`, no limit), `REASONING_EFFORT` (default `max` for Claude, GLM,
 GPT-6 and DeepSeek-V4, `high` for other models), `VIEW_IMAGE` (default `0`;
 `1` adds the `view_image` tool, which shows the model a PNG or JPEG as image
-input, for models and endpoints that take images) and `VIEW_IMAGE_MAX_SIDE`
-(default `1568`: the longest side, in pixels, of an image sent).
+input, for models and endpoints that take images), `VIEW_IMAGE_MAX_SIDE`
+(default `1568`: the longest side, in pixels, of an image sent) and `READ_DOC`
+(default `0`; `1` adds the `read_doc` tool, which converts a PDF, spreadsheet,
+Word file or CSV to text once, caches it under `/tmp/work/docs/` and returns
+the pages or lines asked for).
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ import asyncio
 import base64
 import bisect
 import functools
+import hashlib
 import json
 import os
 import posixpath
@@ -152,6 +156,259 @@ im.save(dst, "PNG", optimize=True)
 if os.path.getsize(dst) > cap:
   im.save(dst, "JPEG", quality=85)
 """
+# read_doc (READ_DOC=1): a PDF, spreadsheet, Word file, CSV or text file is
+# converted to text once in the task container, cached under WORK/DOCS_DIR, and
+# served from the cache by page (a PDF page or a spreadsheet sheet) or line
+# range, READ_DOC_CHARS characters at most per call. A repeat call says that
+# the text came from the cache and when that part was read before.
+READ_DOC = os.environ.get("READ_DOC", "0").strip().lower() in (
+    "1", "true", "yes", "on"
+)
+DOCS_DIR = "docs"
+READ_DOC_CHARS = 20_000
+READ_DOC_BYTES = 8_000_000  # the most bytes of text one document is cut to
+# the marker line that starts each page or sheet in a cached text
+PAGE_MARK = re.compile(r"^=== (?:page|sheet) (\d+) of (\d+)(?:: (.*))? ===$")
+# Runs in the task container: converts argv[1] to the text file argv[2], at
+# most argv[3] bytes. PDFs: pdftotext, else pypdf, PyMuPDF or pdfminer.six.
+# Spreadsheets: openpyxl, else the standard library (cached formula values).
+# Word files: the standard library. Prints "converted <how>"; exits non-zero
+# with a message when the file cannot be converted.
+DOC_SCRIPT = r"""
+import os, subprocess, sys, zipfile
+import xml.etree.ElementTree as ET
+
+SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+SHEETS = ("xlsx", "xlsm")
+TEXTS = ("csv", "tsv", "txt", "md", "json", "xml", "html", "htm", "yaml",
+         "yml", "dat", "inp", "out", "log", "tex", "ini", "cfg")
+
+
+def drop_blank_end(pages):
+  while pages and not pages[-1].strip():
+    pages.pop()
+  return pages
+
+
+def pdf_pages(src):
+  try:
+    run = subprocess.run(["pdftotext", "-layout", src, "-"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         timeout=300)
+    if run.returncode == 0:
+      return "pdftotext", drop_blank_end(
+          run.stdout.decode("utf-8", "replace").split("\f"))
+  except (OSError, subprocess.SubprocessError):
+    pass
+  for module in ("pypdf", "PyPDF2"):
+    try:
+      reader = __import__(module).PdfReader(src)
+      return module, [page.extract_text() or "" for page in reader.pages]
+    except Exception:
+      pass
+  try:
+    import fitz
+    return "pymupdf", [page.get_text() for page in fitz.open(src)]
+  except Exception:
+    pass
+  try:
+    from pdfminer.high_level import extract_text
+    return "pdfminer", drop_blank_end(extract_text(src).split("\f"))
+  except Exception:
+    pass
+  sys.exit("no PDF text converter in the container (pdftotext, pypdf,"
+           " PyMuPDF or pdfminer.six); convert it with bash")
+
+
+def column_name(n):
+  name = ""
+  while n:
+    n, r = divmod(n - 1, 26)
+    name = chr(65 + r) + name
+  return name
+
+
+def column_number(ref):
+  n = 0
+  for ch in ref:
+    if not ch.isalpha():
+      break
+    n = n * 26 + ord(ch.upper()) - 64
+  return n
+
+
+def cell_text(value):
+  if value is None:
+    return ""
+  if isinstance(value, bool):
+    return "TRUE" if value else "FALSE"
+  if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
+    return str(int(value))
+  if hasattr(value, "isoformat"):
+    return value.isoformat()
+  return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def sheet_text(rows):
+  # rows: {row number: {column number: value}}
+  rows = {r: c for r, c in rows.items() if any(cell_text(v) for v in c.values())}
+  if not rows:
+    return "(empty sheet)"
+  width = max(max(c) for c in rows.values())
+  lines = ["row\t" + "\t".join(column_name(n) for n in range(1, width + 1))]
+  for r in sorted(rows):
+    cells = [cell_text(rows[r].get(n)) for n in range(1, max(rows[r]) + 1)]
+    while cells and not cells[-1]:
+      cells.pop()
+    lines.append(str(r) + "\t" + "\t".join(cells))
+  return "\n".join(lines)
+
+
+def xlsx_openpyxl(src):
+  import openpyxl
+  book = openpyxl.load_workbook(src, data_only=True)
+  sheets = []
+  for ws in book.worksheets:
+    rows = {}
+    for row in ws.iter_rows():
+      for c in row:
+        if c.value is not None:
+          rows.setdefault(c.row, {})[c.column] = c.value
+    sheets.append((ws.title, sheet_text(rows)))
+  return sheets
+
+
+def number(text):
+  try:
+    value = float(text)
+  except ValueError:
+    return text
+  return value if value == value and abs(value) != float("inf") else text
+
+
+def xlsx_stdlib(src):
+  z = zipfile.ZipFile(src)
+  names = set(z.namelist())
+  shared = []
+  if "xl/sharedStrings.xml" in names:
+    for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(SHEET_NS + "si"):
+      shared.append("".join(t.text or "" for t in si.iter(SHEET_NS + "t")))
+  rels = {}
+  for rel in ET.fromstring(z.read("xl/_rels/workbook.xml.rels")):
+    rels[rel.get("Id")] = rel.get("Target") or ""
+  sheets = []
+  for sheet in ET.fromstring(z.read("xl/workbook.xml")).iter(SHEET_NS + "sheet"):
+    target = rels.get(sheet.get(REL_NS + "id"), "")
+    path = target.lstrip("/") if target.startswith("/") else "xl/" + target
+    path = os.path.normpath(path).replace(os.sep, "/")
+    rows, r = {}, 0
+    if path in names:
+      for row in ET.fromstring(z.read(path)).iter(SHEET_NS + "row"):
+        r = int(row.get("r") or r + 1)
+        col = 0
+        for c in row.iter(SHEET_NS + "c"):
+          ref = c.get("r")
+          col = column_number(ref) if ref else col + 1
+          kind = c.get("t")
+          if kind == "inlineStr":
+            value = "".join(t.text or "" for t in c.iter(SHEET_NS + "t"))
+          else:
+            v = c.find(SHEET_NS + "v")
+            if v is None or v.text is None:
+              continue
+            value = v.text
+            if kind == "s":
+              value = shared[int(value)]
+            elif kind == "b":
+              value = value == "1"
+            elif kind in (None, "n"):
+              value = number(value)
+          rows.setdefault(r, {})[col] = value
+    sheets.append((sheet.get("name") or "", sheet_text(rows)))
+  return sheets
+
+
+def paragraph(p):
+  parts = []
+  for run in p.iter(WORD_NS + "r"):
+    for el in run:
+      if el.tag == WORD_NS + "t":
+        parts.append(el.text or "")
+      elif el.tag == WORD_NS + "tab":
+        parts.append("\t")
+      elif el.tag in (WORD_NS + "br", WORD_NS + "cr"):
+        parts.append("\n")
+  return "".join(parts)
+
+
+def blocks(parent, lines):
+  for el in parent:
+    if el.tag == WORD_NS + "p":
+      lines.append(paragraph(el))
+    elif el.tag == WORD_NS + "tbl":
+      for tr in el.findall(WORD_NS + "tr"):
+        cells = []
+        for tc in tr.findall(WORD_NS + "tc"):
+          cells.append(" ".join(
+              paragraph(p) for p in tc.iter(WORD_NS + "p")).strip())
+        lines.append(" | ".join(cells))
+      lines.append("")
+    elif el.tag in (WORD_NS + "sdt", WORD_NS + "sdtContent"):
+      blocks(el, lines)
+
+
+def docx_text(src):
+  body = ET.fromstring(zipfile.ZipFile(src).read("word/document.xml"))
+  lines = []
+  blocks(body.find(WORD_NS + "body"), lines)
+  return "\n".join(lines)
+
+
+def convert(src):
+  ext = os.path.splitext(src)[1].lower().lstrip(".")
+  with open(src, "rb") as fh:
+    head = fh.read(8192)
+  if ext == "pdf" or head.startswith(b"%PDF"):
+    how, pages = pdf_pages(src)
+    n = len(pages)
+    return how, "\n".join("=== page %d of %d ===\n%s" % (i + 1, n, t.rstrip())
+                          for i, t in enumerate(pages)) or "(no text)"
+  if ext in SHEETS:
+    try:
+      how, sheets = "openpyxl", xlsx_openpyxl(src)
+    except Exception:
+      how, sheets = "xml", xlsx_stdlib(src)
+    n = len(sheets)
+    return how, "\n".join("=== sheet %d of %d: %s ===\n%s" % (i + 1, n, name, t)
+                          for i, (name, t) in enumerate(sheets))
+  if ext in ("docx", "docm"):
+    return "xml", docx_text(src)
+  if ext in TEXTS or b"\0" not in head:
+    with open(src, "rb") as fh:
+      return "text", fh.read().decode("utf-8-sig", "replace")
+  sys.exit("not a document read_doc converts (pdf, xlsx, xlsm, docx, csv or"
+           " text); inspect it with bash")
+
+
+def main():
+  src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+  how, text = convert(src)
+  data = text.encode("utf-8")
+  if len(data) > cap:
+    data = data[:cap].decode("utf-8", "ignore").encode("utf-8") + (
+        "\n[... cut at %d bytes: read the rest of the original with code ...]"
+        % cap).encode("utf-8")
+  with open(dst + ".part", "wb") as fh:
+    fh.write(data)
+  os.replace(dst + ".part", dst)
+  print("converted " + how)
+
+
+if __name__ == "__main__":
+  main()
+"""
 # characters of notes.md and checklist.md put in place of dropped turns
 NOTES_INSERT_CHARS = 6_000
 CHECKLIST_INSERT_CHARS = 3_000
@@ -263,7 +520,7 @@ client = openai.AsyncOpenAI(
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file{view}. The container has no internet access.{mcp}
+starts in {workdir}), read_file, write_file and edit_file{view}{doc}. The container has no internet access.{mcp}
 
 How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
@@ -274,7 +531,7 @@ credit, a missing one earns none.
 - Keep one script, /tmp/work/package.py, that rebuilds every deliverable in its final place and format from your \
 work files and is safe to run again. Run it after each real improvement, so the graded files always hold your best \
 work. You will be reminded at 30 %, 50 % and 80 % of your budget or time.
-- Read each source document once: convert PDFs, spreadsheets and drawings to text under /tmp/work/, and record the \
+- Read each source document once: {convert}, and record the \
 facts, numbers and decisions you will need in /tmp/work/notes.md as you go. Later, read those files instead of the \
 originals. You will be shown notes.md every 25 calls and when old turns are removed; keep it current. Save scripts you run more than once under /tmp/work/ rather than retyping them.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
@@ -290,6 +547,15 @@ you have rather than start new work.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
+
+DOC_SYSTEM = """, and read_doc, which shows a PDF, spreadsheet, Word file or CSV \
+as text"""
+CONVERT = "convert PDFs, spreadsheets and drawings to text under /tmp/work/"
+DOC_CONVERT = (
+    "read_doc converts each PDF, spreadsheet, Word file or CSV to text once"
+    " (under /tmp/work/docs/) and shows the pages or lines you ask for;"
+    " convert drawings to text or images under /tmp/work/ yourself"
+)
 
 VIEW_SYSTEM = """, and view_image, which shows you a PNG or JPEG (a drawing, plot or scanned \
 page) as an image: look at drawings with it rather than printing their pixels as text"""
@@ -398,6 +664,28 @@ VIEW_TOOL = tool(
     ["path"],
     path={"type": "string"},
 )
+DOC_TOOL = tool(
+    "read_doc",
+    "Read a PDF, spreadsheet (xlsx), Word file (docx), CSV or text file as"
+    " text. The first call converts it once and caches the text under"
+    f" /tmp/work/{DOCS_DIR}/ (search that file with grep); later calls read"
+    f" the cache. Returns at most {READ_DOC_CHARS} characters: ask for the"
+    " pages or lines you need.",
+    ["path"],
+    path={"type": "string"},
+    pages={
+        "type": "string",
+        "description": (
+            'PDF pages or spreadsheet sheets, from 1: "3", "2-5" or "4-".'
+        ),
+    },
+    lines={
+        "type": "string",
+        "description": (
+            'Lines of the cached text, from 1: "120-260" or "300-".'
+        ),
+    },
+)
 MCP_TOOLS = [
     tool(
         "mcp_find",
@@ -417,6 +705,31 @@ MCP_TOOLS = [
         arguments={"type": "object"},
     ),
 ]
+
+
+def span(value: Any, last: int) -> tuple[int, int] | str:
+  """Parses a range such as `3`, `"2-5"` or `"4-"` within `1..last`.
+
+  Args:
+    value: The requested range (an int or a string).
+    last: The highest number there is.
+
+  Returns:
+    `(first, last)` clamped to `last`, or an error message.
+  """
+  text = str(value).strip().replace(" ", "").replace("–", "-")
+  found = re.fullmatch(r"(\d+)(?:(-)(\d*))?", text)
+  if not found:
+    return f'{value!r} is not a range such as "3", "2-5" or "4-"'
+  first = int(found.group(1))
+  end = (
+      int(found.group(3))
+      if found.group(3)
+      else (last if found.group(2) else first)
+  )
+  if first < 1 or first > last or end < first:
+    return f"{value!r} is outside 1-{last}"
+  return first, min(end, last)
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -1212,6 +1525,14 @@ class Agent:
     # (self.calls when shown, message, image part) of the images in view
     self.images: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     self.viewed = 0  # view_image copies made (file names under VIEW_DIR)
+    # read_doc: on with READ_DOC
+    self.read_docs = READ_DOC
+    if self.read_docs:
+      self.tools.append(DOC_TOOL)
+    # read_doc per source path: "cache" (its text file), "text" (that text, as
+    # last read), "converted" (self.calls at the conversion) and "reads"
+    # ((first line, last line, self.calls) of each part shown)
+    self.docs: dict[str, dict[str, Any]] = {}
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1234,6 +1555,8 @@ class Agent:
             "content": SYSTEM.format(
                 workdir=self.session.workdir,
                 view=VIEW_SYSTEM if self.view else "",
+                doc=DOC_SYSTEM if self.read_docs else "",
+                convert=DOC_CONVERT if self.read_docs else CONVERT,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
             ),
@@ -2020,7 +2343,8 @@ class Agent:
 
     Args:
       name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
-        `mcp_find`, `mcp_call`, or a direct MCP tool name).
+        `view_image`, `read_doc`, `mcp_find`, `mcp_call`, or a direct MCP tool
+        name).
       args: Parsed tool arguments dictionary.
 
     Returns:
@@ -2047,6 +2371,7 @@ class Agent:
           "write_file": self.write_file,
           "edit_file": self.edit_file,
           **({"view_image": self.view_image} if self.view else {}),
+          **({"read_doc": self.read_doc} if self.read_docs else {}),
       }.get(name)
       return (
           clip(await handler(**args))
@@ -2285,6 +2610,154 @@ class Agent:
       return None
     return data, found
 
+  async def read_doc(
+      self, path: str, pages: Any = None, lines: Any = None
+  ) -> str:
+    """Returns part of a document's text, converting the document only once.
+
+    The first call converts the file in the task container (`DOC_SCRIPT`) to
+    a text file under `WORK/DOCS_DIR`; later calls use that text while it is
+    newer than the file. A part is a range of pages (PDF pages or spreadsheet
+    sheets, marked by `PAGE_MARK` lines) and of lines, cut to
+    `READ_DOC_CHARS` characters at a line end. A repeat call says that the
+    text came from the cache, and when the same lines were shown before.
+
+    Args:
+      path: The document in the task container.
+      pages: Pages or sheets to show (`"3"`, `"2-5"`, `"4-"`).
+      lines: Lines of the cached text to show, in the same form.
+
+    Returns:
+      A header line, the text and, when the part was cut, where it goes on;
+      or an error message.
+    """
+    src = posixpath.normpath(self.path(str(path)))
+    docs = f"{WORK}/{DOCS_DIR}"
+    digest = hashlib.sha1(src.encode()).hexdigest()[:8]
+    cache = f"{docs}/{posixpath.basename(src)}.{digest}.txt"
+    q = shlex.quote
+    command = (
+        f"[ -f {q(src)} ] || exit 4\n"
+        f"if [ -s {q(cache)} ] && [ {q(cache)} -nt {q(src)} ]; then echo"
+        f" cached; else mkdir -p {q(docs)} && python3 -c {q(DOC_SCRIPT)}"
+        f" {q(src)} {q(cache)} {READ_DOC_BYTES} 2>&1; fi"
+    )
+    timeout = 300
+    left = self.session.time_left()
+    if left is not None:
+      timeout = min(timeout, max(1, int(left - self.finish_margin)))
+    result = await self.session.exec(command, timeout)
+    output = str(result.get("output") or "").strip()
+    if result.get("exit_code") == 4:
+      return f"error: {path} does not exist or is not a file"
+    if result.get("exit_code") != 0:
+      why = " (timed out)" if result.get("timed_out") else ""
+      return f"error: {path} could not be converted{why}: {output[-500:]}"
+    fresh = output != "cached"
+    doc = self.docs.get(src)
+    if fresh or doc is None:
+      text = (await self.session.read_file(cache)).decode("utf-8", "replace")
+      doc = self.docs[src] = {
+          "cache": cache,
+          "text": text,
+          "converted": self.calls if fresh else None,
+          "reads": [],
+      }
+      if fresh:
+        line = f"read_doc: {path} -> {cache} ({output.splitlines()[-1:]})"
+        print(line, file=sys.stderr, flush=True)
+        await self.session.log(line)
+    all_lines = doc["text"].split("\n")
+    total = len(all_lines)
+    marks = [
+        (n, found)
+        for n, text in enumerate(all_lines, 1)
+        for found in [PAGE_MARK.match(text)]
+        if found
+    ]
+    first, last = 1, total
+    if pages not in (None, ""):
+      if not marks:
+        return f"error: {path} has no pages or sheets; ask for lines instead"
+      got = span(pages, len(marks))
+      if isinstance(got, str):
+        return f"error: pages {got}"
+      first = marks[got[0] - 1][0]
+      last = marks[got[1]][0] - 1 if got[1] < len(marks) else total
+    if lines not in (None, ""):
+      got = span(lines, total)
+      if isinstance(got, str):
+        return f"error: lines {got}"
+      first, last = max(first, got[0]), min(last, got[1])
+      if first > last:
+        return f"error: lines {lines} are outside pages {pages}"
+    shown, size, end = [], 0, first
+    for n in range(first, last + 1):
+      text = all_lines[n - 1]
+      if shown and size + len(text) + 1 > READ_DOC_CHARS:
+        break
+      shown.append(text)
+      size, end = size + len(text) + 1, n
+    body = clip("\n".join(shown), READ_DOC_CHARS)
+    # what the document holds, and the pages shown
+    part = f"lines {first}-{end} of {total}"
+    if marks:
+      sheets = [m.group(3) for _, m in marks if m.group(3) is not None]
+      about = (
+          f"{len(marks)} sheets: "
+          + ", ".join(f"{n} {name}" for n, name in enumerate(sheets, 1))
+          if sheets
+          else f"{len(marks)} pages"
+      )
+      about = clip(about, 600)
+      starts = [n for n, _ in marks]
+      part += (
+          f", {'sheets' if sheets else 'pages'}"
+          f" {max(1, bisect.bisect_right(starts, first))}"
+          f"-{max(1, bisect.bisect_right(starts, end))}"
+      )
+    else:
+      about = "text"
+    notes = []
+    if marks and not marks[0][1].group(3):
+      blank = []
+      for i, (n, _) in enumerate(marks):
+        stop = marks[i + 1][0] - 1 if i + 1 < len(marks) else total
+        if first <= n and stop <= end and not "".join(all_lines[n:stop]).strip():
+          blank.append(str(i + 1))
+      if blank:
+        notes.append(
+            f"no text on page {', '.join(blank)} (a scan or a drawing?): render"
+            " it to PNG with code (pdftoppm -png -r 100 -f N -l N)"
+            + (" and look at it with view_image" if self.view else "")
+        )
+    if not fresh:
+      when = (
+          f" (converted at model call {doc['converted']})"
+          if doc["converted"] is not None
+          else ""
+      )
+      notes.append(f"served from the cache, not converted again{when}")
+      seen = [c for a, b, c in doc["reads"] if a <= end and b >= first]
+      if seen:
+        notes.append(
+            f"you were shown these lines at model call {min(seen)}: keep what"
+            f" you need from them in {WORK}/notes.md and read that instead"
+        )
+    doc["reads"].append((first, end, self.calls))
+    header = (
+        f"[read_doc {path}: {about}; text cached in {cache}; showing {part}"
+        + "".join(f"; {n}" for n in notes)
+        + "]"
+    )
+    more = (
+        f"\n[... {last - end} more lines: call read_doc with lines"
+        f' "{end + 1}-{last}", or grep {cache} ...]'
+        if end < last
+        else ""
+    )
+    return f"{header}\n{body}{more}"
+
   def show_images(self) -> None:
     """Adds this turn's images as one user message and retires old ones.
 
@@ -2478,7 +2951,7 @@ class Agent:
 
     Args:
       paths: Files whose modification time to read.
-      dirs: Folders whose newest file to find.
+      dirs: Folders whose newest file to find (read_doc's cache left out).
 
     Returns:
       `{"offset": container clock minus time.time(), "mtimes": {path: seconds
@@ -2492,9 +2965,11 @@ class Agent:
     ]
     if dirs:
       folders = " ".join(shlex.quote(d) for d in dirs)
+      # read_doc's cached texts are not work
+      skip = shlex.quote(f"{WORK}/{DOCS_DIR}/*")
       lines.append(
-          f'echo "newest $(find {folders} -type f -exec stat -c %Y {{}} +'
-          ' 2>/dev/null | sort -n | tail -n 1)"'
+          f'echo "newest $(find {folders} -type f -not -path {skip} -exec stat'
+          ' -c %Y {} + 2>/dev/null | sort -n | tail -n 1)"'
       )
     try:
       result = await self.session.exec("\n".join(lines), 30)
@@ -2593,6 +3068,8 @@ class Agent:
   def watched(self, path: str) -> bool:
     """Returns whether a write to `path` counts as progress."""
     path = posixpath.normpath(path)
+    if path.startswith(f"{WORK}/{DOCS_DIR}/"):
+      return False  # read_doc's cached texts
     return any(path.startswith(d.rstrip("/") + "/") for d in self.watch_dirs())
 
   async def progress_check(self) -> str:

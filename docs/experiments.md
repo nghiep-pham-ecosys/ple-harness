@@ -71,3 +71,10 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
   `TOKEN_BUDGET` through the reported usage (or a 258-tokens-per-768-px-tile estimate without usage), and a 400 that
   refuses images removes them and turns the tool off. The kit proxy (LiteLLM 1.90.0, `vertex_ai/gemini-*`) passes
   data-URL image parts to Vertex as `inline_data` (read from the LiteLLM source, not run).
+- I2 (ple-harness#12): `READ_DOC=1` (set in `submission.yaml`; off by default in `serve.py`) adds a `read_doc` tool:
+  the first call converts a PDF (pdftotext, else pypdf, PyMuPDF or pdfminer.six), xlsx (openpyxl cached values,
+  else the standard library), docx (standard library), csv or text file in the task container to
+  `/tmp/work/docs/<name>.<hash>.txt` with a marker line per PDF page or sheet; it returns the pages or lines asked
+  for, 20,000 characters at most with where to go on; a repeat call reads the cache (converted again only when the
+  source is newer), says so, and names the model call that was shown the same lines; the cache does not count as
+  progress for H5.

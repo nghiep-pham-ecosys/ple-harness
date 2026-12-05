@@ -32,3 +32,6 @@ env:
   # 1568 px). kit/model_proxy (LiteLLM 1.90.0, vertex_ai/gemini-*) turns a data-URL image_url part of a user message
   # into Gemini inline_data, so images reach Vertex; an endpoint that refuses images turns the tool off by itself
   VIEW_IMAGE: "1"
+  # I2 (ple-harness#12): the read_doc tool converts a PDF, xlsx, docx or csv to text once under /tmp/work/docs/
+  # and returns the pages or lines asked for; a repeat call reads the cache and says so (off by default in serve.py)
+  READ_DOC: "1"
