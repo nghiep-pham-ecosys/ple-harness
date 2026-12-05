@@ -8,6 +8,28 @@ Inputs: the public competition pages and the `google-research/ple` repository at
 Labels: *(verify)* = a price, rate or limit not checked today; *unverified* = a claim or inference this document
 could not confirm from a primary source. Quotes are as returned by the fetch tool on 2026-12-05.
 
+## 0. Verified on the official Kaggle Overview (orchestrator, 2026-12-05 11:15 ICT, logged-in Chrome)
+
+Source: https://www.kaggle.com/competitions/physical-engineerings-last-exam/overview (Overview tab, read in full).
+Every *unverified (secondary)* row in §2.2 and the rubric in §2.3 match the official page, with these additions:
+
+- Rubric confirmed: Insight & Failure Analysis 25, Engineering Reasoning 25, Cross-Model Generalizability 15,
+  Efficiency & Scaling 20, Clarity & Visuals 15. Stage 1 is a qualification gate; the top 100 go to Stage 2.
+- Required: ≤ 2,000 words, a Media Gallery cover image, 3 figures (architecture, score vs cost, failure breakdown on
+  the 29 dev tasks), the repo URL and the 40-character commit SHA at the top. The commit holds `submission.yaml`,
+  `serve.py`/`harness.py`, an Apache-2.0 or MIT licence and the unpacked `artifacts/` from `eval/run.py`, and passes
+  `kit check` and `kit artifacts`. A private repo needs the `ple-submission` GitHub App and must go public at close.
+- Cross-model: "at least two models (including any local open-weight or personal API models)": the second model does
+  not have to be a paid google-cloud model.
+- Stage 2 re-runs a random dev sample live; committed artifacts must reproduce, so they must come from the submitted
+  harness version.
+- Stage 2: 56 hidden tasks, 3 runs each, 2 CPUs / 4 GB RAM, 6 h per task, judge Claude Opus 5.5; prizes go to the
+  top 3 by mean score on the score-cost Pareto frontier, with a mean of at least 0.138. HTTP 400 errors and agent
+  crashes count against the score.
+- 11 sponsored models now, including Gemini 4 Carbon, Neon, Hydrogen and Argon (added after launch).
+- Deadline 2027-01-05 23:59 UTC (= 2027-01-06 06:59 ICT). Submitting needs Kaggle identity verification (the
+  page shows "Verify now" on this account).
+
 ## 1. Summary
 
 1. Vòng 1 (Stage 1) chấm **bài Writeup**, không chấm điểm dev: ≤ 2,000 từ, 3 hình bắt buộc, thang 100 điểm; top 100 vào
@@ -273,7 +295,7 @@ Secondary (used only where the Kaggle page could not be read):
 - Listing that cites the Kaggle rules: https://devgrantsdaily.com/items/2026-11-22-kaggle-physical-engineerings-last-exam/
 - Deadline blog: https://iitianvibes.com/blog/deadline-desk/google-kaggle-agent-harness-physical-engineering-last-exam-2027/
 - News post: https://digg.com/ai/l2maeg0x
-- A competitor's public rules notes (rubric table): https://github.com/yudhisutawan/ple-harness/blob/main/docs/RULES-NOTES.md
+- Official rubric and rules: Kaggle Overview tab (§0).
 
 This repo: `docs/plan.md`, `docs/experiments.md`, `docs/failure-analysis-2026-12-04.md`, `docs/design-2026-12-05.md`
 (§2.3 money, §6 options, §9 decisions), issues #9-#15. Run data: `runs/final1-partial-0905/` and
