@@ -35,7 +35,9 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
+import time
 import types
 from typing import Any
 
@@ -105,6 +107,39 @@ KEEP_LAST_MESSAGES = 6
 # compaction and every NOTES_EVERY_CALLS model calls.
 NOTES_EVERY_CALLS = 25
 NOTES_SHOW_CHARS = 3_000
+# Package checkpoints: at these shares of the budget or the time, a note asks
+# the model to run /tmp/work/package.py when a deliverable the task names is
+# missing or was not written in the last STALE_CALLS model calls.
+PACKAGE_SHARES = (0.3, 0.5, 0.8)
+STALE_CALLS = 25
+PACKAGE_SCRIPT = "package.py"
+# A file the task names is a deliverable when it sits in a folder with one of
+# these names, or when it does not exist at the start and one of
+# DELIVER_WORDS comes shortly before it.
+OUTPUT_DIRS = frozenset({
+    "output",
+    "outputs",
+    "deliverable",
+    "deliverables",
+    "submission",
+    "submissions",
+    "results",
+})
+DELIVER_WORDS = re.compile(
+    r"\b(writ|sav|submit|produc|creat|deliver|export|generat|output|place|put"
+    r"|upload|return|provid|packag)",
+    re.I,
+)
+FILE_EXTENSIONS = frozenset(
+    "zip csv tsv xlsx xlsm xls docx doc pdf md txt json jsonl py ipynb dxf dwg"
+    " ifc png jpg jpeg svg html htm yaml yml xml pptx tex step stp stl inp dat"
+    " out geojson kml".split()
+)
+# a file path with an extension: /abs/path.ext, rel/path.ext or name.ext
+PATH_RE = re.compile(
+    r"(?<![\w/.-])((?:/|\.\.?/)?(?:[\w.-]+/)*[\w-][\w.-]*\.([A-Za-z][A-Za-z0-9]{0,5}))"
+    r"(?![\w/])"
+)
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -178,6 +213,9 @@ How to work:
 states (limits, gates, connections, required fields). Then create every deliverable at once, even as a rough \
 draft, where and in the format the task asks, and keep it valid as you improve it: a partial deliverable earns \
 credit, a missing one earns none.
+- Keep one script, /tmp/work/package.py, that rebuilds every deliverable in its final place and format from your \
+work files and is safe to run again. Run it after each real improvement, so the graded files always hold your best \
+work. You will be reminded at 30 %, 50 % and 80 % of your budget or time.
 - Read each source document once: convert PDFs, spreadsheets and drawings to text under /tmp/work/, and record the \
 facts, numbers and decisions you will need in /tmp/work/notes.md as you go. Later, read those files instead of the \
 originals. You will be shown notes.md every 25 calls and when old turns are removed; keep it current. Save scripts you run more than once under /tmp/work/ rather than retyping them.
@@ -372,6 +410,37 @@ def short_arguments(text: str) -> str:
         value_text[:each] + ARGUMENT_CUT_MARK if len(value_text) > each else value
     )
   return json.dumps(out, ensure_ascii=False)
+
+
+def named_files(instruction: str, workdir: str) -> list[tuple[str, bool]]:
+  """Finds the files a task text names, with whether it asks to make them.
+
+  Args:
+    instruction: The task text.
+    workdir: The folder relative paths start from.
+
+  Returns:
+    Up to 20 `(absolute path, asked)` pairs in order of first mention: `asked`
+    is whether one of `DELIVER_WORDS` comes in the 100 characters before a
+    mention.
+  """
+  found: dict[str, bool] = {}
+  for m in PATH_RE.finditer(instruction):
+    if m.group(2).lower() not in FILE_EXTENSIONS:
+      continue
+    path = m.group(1)
+    path = posixpath.normpath(
+        path if path.startswith("/") else posixpath.join(workdir, path)
+    )
+    before = instruction[max(0, m.start() - 100):m.start()]
+    asked = bool(DELIVER_WORDS.search(before))
+    found[path] = found.get(path, False) or asked
+  return list(found.items())[:20]
+
+
+def in_output_dir(path: str) -> bool:
+  """Returns whether `path` sits in a folder named like an output folder."""
+  return any(part.lower() in OUTPUT_DIRS for part in path.split("/")[:-1])
 
 
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
@@ -913,6 +982,10 @@ class Agent:
     # compact() changed the conversation since the last notes check
     self.compacted = False
     self.notes_shown_at = 0  # self.calls at the last notes check
+    self.started = time.time()
+    self.call_times: list[float] = []  # time.time() of each counted call
+    self.deliverables: list[str] = []  # files the task asks for (paths)
+    self.package_noted: set[float] = set()  # PACKAGE_SHARES already checked
     self.budget_noted: set[float] = set()  # BUDGET_NOTES shares already shown
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
@@ -954,6 +1027,7 @@ class Agent:
         },
         {"role": "user", "content": self.session.instruction},
     ]
+    await self.find_deliverables()
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     while True:
@@ -1030,6 +1104,13 @@ class Agent:
           if self.input_used >= share * TOKEN_BUDGET and share not in self.budget_noted:
             self.budget_noted.add(share)
             self.messages[-1]["content"] += "\n" + note
+      share = self.used_share()
+      due = {s for s in PACKAGE_SHARES if share >= s} - self.package_noted
+      if due:
+        self.package_noted |= due
+        note = await self.package_check(max(due))
+        if note:
+          self.messages[-1]["content"] += "\n" + note
       if self.prompt_tokens > self.compact_at():
         await self.compact()
       if (
@@ -1644,6 +1725,7 @@ class Agent:
           or 0
       )
     self.calls += 1
+    self.call_times.append(time.time())
     self.input_used += prompt
     budget = f" of {TOKEN_BUDGET}" if TOKEN_BUDGET else ""
     print(
@@ -1965,6 +2047,132 @@ class Agent:
     except (taskbridge.TaskError, OSError, RuntimeError, ValueError):
       return ""
     return data.decode("utf-8", "replace")
+
+  def used_share(self) -> float:
+    """Returns the larger used share of `TOKEN_BUDGET` and of the task's time.
+
+    Returns:
+      A share from 0 up (0 when neither a budget nor a time limit is set).
+    """
+    shares = [self.input_used / TOKEN_BUDGET] if TOKEN_BUDGET else []
+    total, left = (
+        self.session.limits.get("agent_timeout_sec"),
+        self.session.time_left(),
+    )
+    if isinstance(total, (int, float)) and total > 0 and left is not None:
+      shares.append(1 - left / total)
+    return max(shares, default=0.0)
+
+  async def probe(
+      self, paths: list[str], dirs: list[str] | None = None
+  ) -> dict[str, Any] | None:
+    """Reads modification times in the task container with one command.
+
+    Args:
+      paths: Files whose modification time to read.
+      dirs: Folders whose newest file to find.
+
+    Returns:
+      `{"offset": container clock minus time.time(), "mtimes": {path: seconds
+      or None if missing}, "newest": seconds or None}`, or None if the
+      command failed.
+    """
+    lines = ['echo "now $(date +%s)"']
+    lines += [
+        f'echo "path {n} $(stat -c %Y {shlex.quote(p)} 2>/dev/null || echo -)"'
+        for n, p in enumerate(paths)
+    ]
+    if dirs:
+      folders = " ".join(shlex.quote(d) for d in dirs)
+      lines.append(
+          f'echo "newest $(find {folders} -type f -exec stat -c %Y {{}} +'
+          ' 2>/dev/null | sort -n | tail -n 1)"'
+      )
+    try:
+      result = await self.session.exec("\n".join(lines), 30)
+    except (taskbridge.TaskError, OSError, RuntimeError, ValueError) as exc:
+      await self.session.log(f"probe failed: {exc}")
+      return None
+    out: dict[str, Any] = {"mtimes": {p: None for p in paths}, "newest": None}
+    for line in str(result.get("output") or "").splitlines():
+      words = line.split()
+      try:
+        if words[:1] == ["now"] and len(words) == 2:
+          out["offset"] = int(words[1]) - time.time()
+        elif words[:1] == ["path"] and len(words) == 3 and words[2] != "-":
+          out["mtimes"][paths[int(words[1])]] = int(words[2])
+        elif words[:1] == ["newest"] and len(words) == 2:
+          out["newest"] = int(words[1])
+      except (ValueError, IndexError):
+        continue
+    return out if "offset" in out else None
+
+  async def find_deliverables(self) -> None:
+    """Sets `deliverables`: the files the task names and asks for.
+
+    A named file is a deliverable when it sits in an output-like folder, or
+    when it does not exist at the start and the task asks to make it.
+    """
+    named = named_files(self.session.instruction, self.session.workdir)
+    if not named:
+      return
+    found = await self.probe([p for p, _ in named])
+    existing = found["mtimes"] if found else {}
+    self.deliverables = [
+        p
+        for p, asked in named
+        if in_output_dir(p) or (asked and found and existing[p] is None)
+    ]
+    if self.deliverables:
+      await self.session.log(f"deliverables: {', '.join(self.deliverables)}")
+
+  async def package_check(self, share: float) -> str:
+    """Returns a package checkpoint note, or "" when the package is current.
+
+    Args:
+      share: The share of the budget or time just passed.
+
+    Returns:
+      A note asking to run /tmp/work/package.py when a deliverable is missing
+      or was not written in the last `STALE_CALLS` calls, or (no deliverable
+      known) when package.py does not exist.
+    """
+    script = f"{WORK}/{PACKAGE_SCRIPT}"
+    found = await self.probe(self.deliverables + [script])
+    if found is None:
+      return ""
+    mtimes = found["mtimes"]
+    since = (
+        self.call_times[-STALE_CALLS]
+        if len(self.call_times) >= STALE_CALLS
+        else self.started
+    ) + found["offset"]
+    missing = [p for p in self.deliverables if mtimes[p] is None]
+    # a second of slack: modification times are whole seconds
+    stale = [
+        p
+        for p in self.deliverables
+        if mtimes[p] is not None and mtimes[p] < since - 1
+    ]
+    problems = []
+    if missing:
+      problems.append("missing: " + ", ".join(missing))
+    if stale:
+      problems.append(
+          f"not changed in the last {STALE_CALLS} calls: " + ", ".join(stale)
+      )
+    if not self.deliverables and mtimes[script] is None:
+      problems.append(f"{script} does not exist yet")
+    if not problems:
+      return ""
+    return (
+        f"[Package checkpoint: {round(share * 100)} % of your budget or time"
+        f" is used. {'; '.join(problems)}. Run python3 {script} now so every"
+        " deliverable holds your best work so far (write it first if needed:"
+        " one script, safe to run again, that rebuilds every deliverable in its"
+        " final place and format from your work files), check the result"
+        f" against {WORK}/checklist.md, then go on.]"
+    )
 
   async def notes_check(self) -> str:
     """Returns the note that shows notes.md and asks the model to update it.
