@@ -78,3 +78,10 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
   for, 20,000 characters at most with where to go on; a repeat call reads the cache (converted again only when the
   source is newer), says so, and names the model call that was shown the same lines; the cache does not count as
   progress for H5.
+- I3 (ple-harness#13): `DELIVERABLE_CHECK` (on by default; `"1"` in `submission.yaml`): when the model first answers
+  without a tool call, the harness checks each deliverable the task names (H4) or `/tmp/work/checklist.md` names (in
+  an output-like folder, or under a deliverable heading or word and new since the start): it exists, opens as its
+  format (zip with members, xlsx, xlsm, docx, pptx, pdf, json, jsonl, csv, tsv; a header-only CSV counts as a
+  problem) with stdlib python3 in the task container, and changed since the first version a probe saw (when that was
+  25 or more calls ago; a template left as given counts). Problems go back to the model once as a user message; the
+  next answer ends the run. Checklist deliverables also join the H4 checkpoints (30 at most in all).

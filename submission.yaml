@@ -35,3 +35,6 @@ env:
   # I2 (ple-harness#12): the read_doc tool converts a PDF, xlsx, docx or csv to text once under /tmp/work/docs/
   # and returns the pages or lines asked for; a repeat call reads the cache and says so (off by default in serve.py)
   READ_DOC: "1"
+  # I3 (ple-harness#13): before the agent may finish, the harness checks once that each deliverable the task or
+  # /tmp/work/checklist.md names exists, opens as its format and changed after its first draft (on by default)
+  DELIVERABLE_CHECK: "1"
