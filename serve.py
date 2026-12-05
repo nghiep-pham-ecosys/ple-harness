@@ -827,6 +827,7 @@ class Agent:
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
     self.input_used = 0  # input tokens sent over the whole task (TOKEN_BUDGET)
+    self.calls = 0  # model calls made, notes calls included
     self.budget_noted: set[float] = set()  # BUDGET_NOTES shares already shown
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
@@ -1323,19 +1324,24 @@ class Agent:
         min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
     )
 
-  def estimate_prompt_tokens(self) -> int:
+  def estimate_prompt_tokens(
+      self, messages: list[dict[str, Any]] | None = None
+  ) -> int:
     """Estimates prompt token count at four JSON characters per token.
 
     Skips `output_items`, which repeat a Responses API turn's text and calls
     plus encrypted reasoning whose length does not track its token count.
 
+    Args:
+      messages: The messages to measure (default `self.messages`).
+
     Returns:
-      Estimated number of tokens in `self.messages`.
+      Estimated number of tokens in `messages`.
     """
     return (
         sum(
             len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
+            for m in (self.messages if messages is None else messages)
         )
         // 4
     )
@@ -1498,23 +1504,54 @@ class Agent:
           reply.finish = reason if reason == "content_filter" else "length"
 
   async def record(self, reply: Reply) -> None:
-    """Updates `prompt_tokens` from `reply` and reports token usage.
+    """Updates `prompt_tokens` from `reply` and counts it toward the budget.
 
     Args:
       reply: Completed `Reply` from `stream()`.
     """
-    if reply.usage is None:
-      self.prompt_tokens = self.estimate_prompt_tokens()
-      return
-    self.prompt_tokens = reply.usage.prompt_tokens or 0
-    self.input_used += self.prompt_tokens
+    self.prompt_tokens = await self.count(reply, self.messages)
+
+  async def count(
+      self, reply: Reply, sent: list[dict[str, Any]], kind: str = "call"
+  ) -> int:
+    """Counts one model call toward `TOKEN_BUDGET`, logs it and reports it.
+
+    Every call counts, the compaction notes call included, so the budget is a
+    hard cap. The `serve.log` line (stderr) gives input, cached and output
+    tokens. An endpoint that reports no usage is counted at the estimate of
+    the messages sent.
+
+    Args:
+      reply: Completed `Reply` from `stream()`.
+      sent: The messages the call sent.
+      kind: `call` for an agent turn, `notes` for a compaction notes call.
+
+    Returns:
+      The call's input tokens.
+    """
+    usage, how = reply.usage, ""
+    if usage is None:
+      prompt, cached, out = self.estimate_prompt_tokens(sent), 0, 0
+      how = ", estimated: no usage reported"
+    else:
+      prompt, out = usage.prompt_tokens or 0, usage.completion_tokens or 0
+      cached = (
+          getattr(
+              getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0
+          )
+          or 0
+      )
+    self.calls += 1
+    self.input_used += prompt
+    budget = f" of {TOKEN_BUDGET}" if TOKEN_BUDGET else ""
     print(
-        f"model call: {self.prompt_tokens} in /"
-        f" {reply.usage.completion_tokens or 0} out tokens",
+        f"model call: {prompt} in / {cached} cached / {out} out tokens"
+        f" ({kind} {self.calls}, used {self.input_used}{budget}{how})",
         file=sys.stderr,
         flush=True,
     )
     await self.report(reply)
+    return prompt
 
   async def report(self, reply: Reply) -> None:
     """Reports token usage from `reply` to the evaluator session if present.
@@ -1750,18 +1787,16 @@ class Agent:
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
       return bool(cuts)
+    asked = self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}]
     try:
-      notes = await self.stream(
-          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
-          "none",
-          self.finish_margin,
-      )
+      notes = await self.stream(asked, "none", self.finish_margin)
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
       return bool(cuts)
-    await self.report(notes)
+    if notes.usage is not None or notes.finish is not None:
+      await self.count(notes, asked, "notes")
     if notes.finish is None:
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"
