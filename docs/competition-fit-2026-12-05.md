@@ -301,3 +301,19 @@ This repo: `docs/plan.md`, `docs/experiments.md`, `docs/failure-analysis-2026-12
 (§2.3 money, §6 options, §9 decisions), issues #9-#15. Run data: `runs/final1-partial-0905/` and
 `runs/vm-2026-12-04/` (gitignored); per-task comparison computed from each trial's `result.json`
 (`verifier_result.rewards.reward`, `agent_result.n_input_tokens`).
+
+## 9. Nghiep's decisions (2026-12-05, S24)
+
+| # | Decision |
+|---|---|
+| 1 | Start the writeup now and run option L in parallel (B → C → second model) |
+| 2 | Second model: `gpt-oss-120b` (3-task pilot first) |
+| 3 | I1: test effort `medium` only, after B0 confirms the proxy sends it |
+| 4 | Keep the B cap at 1 M VND |
+| 5 | I6: no separate repeat runs; one full exported run is submitted, never a best-of-N |
+| 6 | If credit is short for C: raise the December Vertex cap within the remaining credit; else back to A2 |
+| 7 | No re-grading with the official judge; the writeup names the judge used |
+| 8 | Rubric verified on the Kaggle overview (§0) |
+| 9 | Make the repo public before 2027-01-03 through the private-to-public checklist, with a final yes |
+| 10 | Engineering-reasoning walkthrough: seismic-diaphragm-shear |
+| 11 | "Làm nộp luôn": submit the Writeup as soon as it meets the minimum requirements, then edit and re-submit until the deadline (Kaggle allows it); each submit still gets Nghiep's yes |
