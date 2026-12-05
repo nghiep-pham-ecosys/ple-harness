@@ -54,3 +54,5 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
   assistant turn (signature fields kept), old results and old tool-call arguments over 600 characters cut, then the
   oldest turns dropped for `notes.md` + `checklist.md`; one notes call only when `notes.md` is empty, never repeated
   after a failure; a `context: compacted` line gives the prompt size per field.
+- H3: after each compaction and every 25 calls the harness shows the first 3,000 characters of `/tmp/work/notes.md`
+  and asks for an update (or asks to write it); the cut marker points to `notes.md` instead of "run the tool again".

@@ -86,7 +86,8 @@ COMPACT_TARGET_TOKENS = int(os.environ.get("COMPACT_TARGET_TOKENS", "60000"))
 CUT_CHARS = 600
 CUT_KEEP = 400
 RESULT_CUT_MARK = (
-    "\n[... removed to save context; run the tool again if needed ...]"
+    "\n[... removed to save context; what you recorded is in /tmp/work/notes.md"
+    " ...]"
 )
 ARGUMENT_CUT_MARK = " [... cut to save context ...]"
 # Assistant fields holding reasoning text. Only the newest assistant turn keeps
@@ -100,6 +101,10 @@ NOTES_INSERT_CHARS = 6_000
 CHECKLIST_INSERT_CHARS = 3_000
 # the newest messages always kept when old turns are dropped
 KEEP_LAST_MESSAGES = 6
+# The harness shows the start of notes.md and asks for an update after each
+# compaction and every NOTES_EVERY_CALLS model calls.
+NOTES_EVERY_CALLS = 25
+NOTES_SHOW_CHARS = 3_000
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -175,7 +180,7 @@ draft, where and in the format the task asks, and keep it valid as you improve i
 credit, a missing one earns none.
 - Read each source document once: convert PDFs, spreadsheets and drawings to text under /tmp/work/, and record the \
 facts, numbers and decisions you will need in /tmp/work/notes.md as you go. Later, read those files instead of the \
-originals. Save scripts you run more than once under /tmp/work/ rather than retyping them.
+originals. You will be shown notes.md every 25 calls and when old turns are removed; keep it current. Save scripts you run more than once under /tmp/work/ rather than retyping them.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Produce office and binary formats (docx, xlsx, pdf, zip, ...) with code, such as python3 and the libraries in the \
@@ -905,6 +910,9 @@ class Agent:
     # definitions, chat template), from the last call
     self.overhead = 0
     self.notes_failed = False  # a failed notes call is never repeated
+    # compact() changed the conversation since the last notes check
+    self.compacted = False
+    self.notes_shown_at = 0  # self.calls at the last notes check
     self.budget_noted: set[float] = set()  # BUDGET_NOTES shares already shown
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
@@ -1024,6 +1032,12 @@ class Agent:
             self.messages[-1]["content"] += "\n" + note
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+      if (
+          self.compacted
+          or self.calls - self.notes_shown_at >= NOTES_EVERY_CALLS
+      ):
+        self.compacted, self.notes_shown_at = False, self.calls
+        self.messages[-1]["content"] += "\n" + await self.notes_check()
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1861,6 +1875,7 @@ class Agent:
     if self.estimate_prompt_tokens() > limit:
       changed = self.cut_old(limit, recent=True) or changed
     self.prompt_tokens = self.estimate_prompt_tokens() + self.overhead + extra
+    self.compacted = self.compacted or changed
     fields = ", ".join(f"{k} {v}" for k, v in self.prompt_fields().items())
     line = (
         f"context: compacted {before} -> {self.prompt_tokens} tokens (target"
@@ -1950,6 +1965,31 @@ class Agent:
     except (taskbridge.TaskError, OSError, RuntimeError, ValueError):
       return ""
     return data.decode("utf-8", "replace")
+
+  async def notes_check(self) -> str:
+    """Returns the note that shows notes.md and asks the model to update it.
+
+    Returns:
+      The first `NOTES_SHOW_CHARS` characters of notes.md with a request to
+      update it, or a request to write it when it is empty or missing.
+    """
+    notes = await self.read_work("notes.md")
+    if not notes.strip():
+      return (
+          f"[Notes check: {WORK}/notes.md is empty or missing. Write it now:"
+          " the facts, numbers, decisions and file states you will need, so"
+          " that you never read a source twice.]"
+      )
+    more = (
+        "\n[... the rest is in the file ...]"
+        if len(notes) > NOTES_SHOW_CHARS
+        else ""
+    )
+    return (
+        f"[Notes check: {WORK}/notes.md begins:\n{notes[:NOTES_SHOW_CHARS]}{more}\n"
+        "If recent calls found facts, numbers, decisions or file states it"
+        " lacks, add them now. Read it instead of re-reading sources.]"
+    )
 
   async def drop_turns(self, limit: int) -> bool:
     """Drops the oldest turns and puts notes.md and checklist.md in their place.
