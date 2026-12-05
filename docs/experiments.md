@@ -64,3 +64,10 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
   run `package.py` and change approach.
 - H6: `TOKEN_BUDGET` 10,000,000 in `submission.yaml` (was 14,000,000), every call counted (H1); budget notes at 50 and
   80 % (was 85 %).
+- H8 (ple-harness#10): `VIEW_IMAGE=1` (set in `submission.yaml`; off by default in `serve.py`) adds a `view_image`
+  tool: a PNG or JPEG goes to the model as an `image_url` part of a user message after the tool results, downscaled
+  in the task container to 1,568 px on its longest side (`VIEW_IMAGE_MAX_SIDE`; python3 + Pillow, else ImageMagick,
+  else the original within 3 MB), in view for 10 model calls and 3 images at most; image tokens count toward
+  `TOKEN_BUDGET` through the reported usage (or a 258-tokens-per-768-px-tile estimate without usage), and a 400 that
+  refuses images removes them and turns the tool off. The kit proxy (LiteLLM 1.90.0, `vertex_ai/gemini-*`) passes
+  data-URL image parts to Vertex as `inline_data` (read from the LiteLLM source, not run).
