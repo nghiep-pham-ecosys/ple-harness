@@ -38,3 +38,7 @@ env:
   # I3 (ple-harness#13): before the agent may finish, the harness checks once that each deliverable the task or
   # /tmp/work/checklist.md names exists, opens as its format and changed after its first draft (on by default)
   DELIVERABLE_CHECK: "1"
+  # I4 (ple-harness#14): phase budgets, shares of TOKEN_BUDGET that add up to 1; unspent share passes to the next
+  # phase, the harness tracks the phase from tool activity and moves the agent on with a note when a share is spent
+  # (off by default in serve.py)
+  PHASE_BUDGETS: "understand=0.10,checklist=0.05,draft=0.12,compute=0.43,verify=0.12,package=0.18"

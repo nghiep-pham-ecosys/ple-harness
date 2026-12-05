@@ -34,7 +34,11 @@ Word file or CSV to text once, caches it under `/tmp/work/docs/` and returns
 the pages or lines asked for) and `DELIVERABLE_CHECK` (default `1`: before the
 model may finish, the harness checks once that each deliverable the task or
 `/tmp/work/checklist.md` names exists, opens as its format and changed after
-its first draft, and returns the problems to the model; `0` turns it off).
+its first draft, and returns the problems to the model; `0` turns it off) and
+`PHASE_BUDGETS` (default `0`, off; with `TOKEN_BUDGET`, `1` or a list such as
+`understand=0.1,checklist=0.05,draft=0.12,compute=0.43,verify=0.12,package=0.18`
+gives each phase of the work a share of the budget, tracks the phase from tool
+activity, and moves the agent on with a note when a phase's share is spent).
 """
 
 from __future__ import annotations
@@ -431,6 +435,66 @@ PACKAGE_SCRIPT = "package.py"
 # deliverable's folder, a note asks the model to record what blocks it,
 # package and change approach.
 NO_PROGRESS_CALLS = 20
+# Phase budgets (PHASE_BUDGETS, off by default; needs TOKEN_BUDGET): the work
+# runs through PHASES in order, each with a share of TOKEN_BUDGET. Unspent
+# share passes on, so a phase ends when the counter (H1, every call) passes the
+# sum of the shares up to it. The harness tracks the phase from tool activity
+# (phase_of) and from its own notes: when the phase's share is spent, a note
+# moves the agent on to the phase the budget has reached. PHASE_BUDGETS is "1"
+# for DEFAULT_PHASE_BUDGETS or a list such as "understand=0.1,compute=0.5";
+# phases left out get no share, and the shares are scaled to add up to 1.
+PHASES = ("understand", "checklist", "draft", "compute", "verify", "package")
+DEFAULT_PHASE_BUDGETS = (
+    "understand=0.10,checklist=0.05,draft=0.12,compute=0.43,verify=0.12,"
+    "package=0.18"
+)
+PHASE_PLAN = {
+    "understand": "understand the task and its files",
+    "checklist": f"write {WORK}/checklist.md",
+    "draft": "draft every deliverable",
+    "compute": "compute and improve",
+    "verify": "verify against the checklist",
+    "package": "package and finish",
+}
+# what the note asks for when it moves the agent on to a phase
+PHASE_ASK = {
+    "checklist": (
+        f"write {WORK}/checklist.md now (every deliverable with its path and"
+        " format, every hard requirement), then draft every deliverable"
+    ),
+    "draft": (
+        "create every deliverable now, rough if need be, in its final place and"
+        f" format through {WORK}/{PACKAGE_SCRIPT}, then improve it"
+    ),
+    "compute": (
+        f"every deliverable should exist by now (run python3 {WORK}/"
+        f"{PACKAGE_SCRIPT} if not); spend the next share on the calculations"
+        " that improve them, and put each result into the files"
+    ),
+    "verify": (
+        "stop new analysis; run code that checks each item of"
+        f" {WORK}/checklist.md against the deliverables and fix what fails"
+    ),
+    "package": (
+        f"run python3 {WORK}/{PACKAGE_SCRIPT} now, open every deliverable"
+        " again, then finish with your summary"
+    ),
+}
+PHASE_SYSTEM = (
+    " It is planned in phases, each with a share of it: {plan}. A phase that"
+    " needs less leaves its share to the next; when a phase has used its"
+    " share, you will be told to move on."
+)
+# command signs used by phase_of: code run, file write (after QUIET_RE is
+# removed), a check script and a zip
+RUN_CODE_RE = re.compile(r"\b(?:python[\d.]*|node|Rscript|julia|octave)\b")
+QUIET_RE = re.compile(r"\d?>&\d|&?\d?>\s*/dev/null")
+WRITE_RE = re.compile(
+    r">|\btee\b|\.write|open\([^)]*['\"][wax]|\.save\(|savefig|to_csv"
+    r"|to_excel|to_json|writestr|make_archive|\bcp\b|\bmv\b"
+)
+VERIFY_RE = re.compile(r"(?:verif|validat|check|test)\w*\.py\b|\bassert\b", re.I)
+ZIP_RE = re.compile(r"\bzip\s|zipfile|make_archive")
 # A file the task names is a deliverable when it sits in a folder with one of
 # these names, or when it does not exist at the start and one of
 # DELIVER_WORDS comes shortly before it.
@@ -670,7 +734,7 @@ container, so they are real files of that format.
 open every deliverable again. In your summary, call a requirement met only if such a check showed it; name the \
 ones that failed or were not checked.
 - Your model use has a budget. You will be told when half and most of it are used; then finish and package what \
-you have rather than start new work.
+you have rather than start new work.{phases}
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
@@ -1120,6 +1184,118 @@ def checklist_files(text: str, workdir: str) -> list[tuple[str, bool]]:
 def in_output_dir(path: str) -> bool:
   """Returns whether `path` sits in a folder named like an output folder."""
   return any(part.lower() in OUTPUT_DIRS for part in path.split("/")[:-1])
+
+
+def phase_shares(text: str) -> tuple[float, ...] | None:
+  """Parses `PHASE_BUDGETS` into one share per phase of `PHASES`.
+
+  Args:
+    text: "0" (or empty) for off, "1" for `DEFAULT_PHASE_BUDGETS`, or
+      `name=share` items separated by commas.
+
+  Returns:
+    The shares in `PHASES` order, scaled to add up to 1, or None when off.
+
+  Raises:
+    ValueError: on an unknown phase, a negative share or no share at all.
+  """
+  text = text.strip().lower()
+  if text in ("", "0", "false", "no", "off"):
+    return None
+  if text in ("1", "true", "yes", "on"):
+    text = DEFAULT_PHASE_BUDGETS
+  shares = dict.fromkeys(PHASES, 0.0)
+  for item in text.split(","):
+    name, sep, value = item.partition("=")
+    name = name.strip()
+    if not sep or name not in shares:
+      raise ValueError(f"PHASE_BUDGETS: {item.strip()!r} is not phase=share")
+    shares[name] = float(value)
+    if shares[name] < 0:
+      raise ValueError(f"PHASE_BUDGETS: {item.strip()!r} is negative")
+  total = sum(shares.values())
+  if total <= 0:
+    raise ValueError("PHASE_BUDGETS: no phase has a share")
+  return tuple(shares[p] / total for p in PHASES)
+
+
+PHASE_SHARES = phase_shares(os.environ.get("PHASE_BUDGETS", "0"))
+
+
+def phase_of(
+    name: str,
+    args: dict[str, Any],
+    phase: int,
+    deliverables: list[str],
+    workdir: str,
+) -> int:
+  """Returns the phase a tool call shows the agent in, never an earlier one.
+
+  Signs, by index of `PHASES`: writing checklist.md (checklist); writing a
+  deliverable, a file in an output-like folder or package.py, or running
+  package.py (draft); after the draft, running code, writing a work file or
+  calling a task tool (compute); after compute, reading checklist.md or
+  running a check script (verify); after verify, running package.py or
+  making a zip (package). Reading sources never moves the phase.
+
+  Args:
+    name: The tool called.
+    args: Its parsed arguments.
+    phase: The current phase index.
+    deliverables: The deliverable paths known so far.
+    workdir: The folder relative paths start from.
+
+  Returns:
+    The phase index after the call.
+  """
+  checklist, draft, compute, verify, package = 1, 2, 3, 4, 5
+  work = WORK.rstrip("/")
+  listed = f"{work}/checklist.md"
+  script = f"{work}/{PACKAGE_SCRIPT}"
+
+  def deliverable(path: str) -> bool:
+    return path in deliverables or in_output_dir(path)
+
+  path = str(args.get("path", ""))
+  path = posixpath.normpath(
+      path if path.startswith("/") else posixpath.join(workdir, path)
+  )
+  if name in ("write_file", "edit_file"):
+    if path == listed:
+      return max(phase, checklist)
+    if deliverable(path) or path == script:
+      return max(phase, draft)
+    if phase >= draft and path.startswith(work + "/"):
+      return max(phase, compute)
+    return phase
+  if name == "read_file":
+    if phase >= compute and path == listed:
+      return verify
+    return phase
+  if name in ("read_doc", "view_image", "mcp_find"):
+    return phase
+  if name != "bash":  # a task tool (MCP)
+    return max(phase, compute) if phase >= draft else phase
+  command = str(args.get("command", ""))
+  paths = [p for _, p in mentions(command, workdir)]
+  writes = bool(WRITE_RE.search(QUIET_RE.sub("", command)))
+  runs = bool(RUN_CODE_RE.search(command))
+  if runs and re.search(rf"\b{re.escape(PACKAGE_SCRIPT)}\b", command):
+    return package if phase >= verify else max(phase, draft)
+  if phase >= verify and ZIP_RE.search(command):
+    return package
+  if any(p.endswith("/checklist.md") for p in paths):
+    if writes and phase <= checklist:
+      return checklist
+    if not writes and phase >= compute:
+      return max(phase, verify)
+  if writes and any(deliverable(p) for p in paths):
+    return max(phase, draft)
+  if phase >= compute and runs and VERIFY_RE.search(command):
+    return max(phase, verify)
+  if phase == draft and runs:
+    return compute
+  return phase
 
 
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
@@ -1710,6 +1886,22 @@ class Agent:
     # last read), "converted" (self.calls at the conversion) and "reads"
     # ((first line, last line, self.calls) of each part shown)
     self.docs: dict[str, dict[str, Any]] = {}
+    # phase budgets: on with PHASE_BUDGETS and TOKEN_BUDGET; self.phase is an
+    # index of PHASES, and phase_ends the share of TOKEN_BUDGET at which each
+    # phase ends (the running sum of PHASE_SHARES)
+    self.phases = bool(PHASE_SHARES and TOKEN_BUDGET)
+    self.phase_ends: list[float] = []
+    for share in PHASE_SHARES or ():
+      # rounded, so a share such as 0.15 is not missed by a float's last bit
+      self.phase_ends.append(
+          round((self.phase_ends[-1] if self.phase_ends else 0) + share, 9)
+      )
+    # the first phase with a share
+    self.phase = next(
+        (n for n, s in enumerate(PHASE_SHARES or ()) if s > 0), 0
+    )
+    self.phase_notes = 0  # phase notes given
+    self.phase_log: list[str] = []  # the serve.log line of each phase change
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1736,6 +1928,7 @@ class Agent:
                 convert=DOC_CONVERT if self.read_docs else CONVERT,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
+                phases=self.phase_plan(),
             ),
         },
         {"role": "user", "content": self.session.instruction},
@@ -1814,6 +2007,14 @@ class Agent:
             and self.watched(self.path(str(args.get("path", ""))))
         ):
           self.last_write_call = self.calls
+        if self.phases and isinstance(args, dict):
+          self.move_phase(
+              phase_of(
+                  call["name"], args, self.phase, self.deliverables,
+                  self.session.workdir,
+              ),
+              "activity",
+          )
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"
@@ -1825,11 +2026,15 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      # an H4, H5 or H6 note this turn holds back the phase note to a later
+      # turn, so at most one of them and a phase note never stack
+      noted = False
       if TOKEN_BUDGET:
         for share, note in BUDGET_NOTES:
           if self.input_used >= share * TOKEN_BUDGET and share not in self.budget_noted:
             self.budget_noted.add(share)
             self.messages[-1]["content"] += "\n" + note
+            noted = True
       share = self.used_share()
       due = {s for s in PACKAGE_SHARES if share >= s} - self.package_noted
       if due:
@@ -1837,8 +2042,14 @@ class Agent:
         note = await self.package_check(max(due))
         if note:
           self.messages[-1]["content"] += "\n" + note
+          noted = True
       if self.calls - self.last_write_call >= NO_PROGRESS_CALLS:
         note = await self.progress_check()
+        if note:
+          self.messages[-1]["content"] += "\n" + note
+          noted = True
+      if self.phases and not noted:
+        note = await self.phase_check()
         if note:
           self.messages[-1]["content"] += "\n" + note
       if self.prompt_tokens > self.compact_at():
@@ -3437,6 +3648,84 @@ class Agent:
         f" {WORK}/notes.md what you tried and what blocks you, run python3"
         f" {WORK}/{PACKAGE_SCRIPT} so the deliverables hold your best result,"
         " then change your approach, or finish if the work is done.]"
+    )
+
+  def phase_plan(self) -> str:
+    """Returns the system prompt's phase sentence, or "" with phases off."""
+    if not self.phases:
+      return ""
+    plan = ", ".join(
+        f"{PHASE_PLAN[p]} {round(s * 100)} %"
+        for p, s in zip(PHASES, PHASE_SHARES or ())
+        if s > 0
+    )
+    return PHASE_SYSTEM.format(plan=plan)
+
+  def move_phase(self, phase: int, why: str) -> None:
+    """Moves to `phase` when it is later than the current one, and logs it.
+
+    Args:
+      phase: An index of `PHASES`.
+      why: What showed it (`activity`, `files` or `note`).
+    """
+    if phase <= self.phase:
+      return
+    self.phase = phase
+    line = (
+        f"phase: {PHASES[phase]} at call {self.calls}, used"
+        f" {self.input_used} of {TOKEN_BUDGET} ({why})"
+    )
+    print(line, file=sys.stderr, flush=True)
+    self.phase_log.append(line)
+
+  async def phase_check(self) -> str:
+    """Returns the note that moves the agent on when its phase's share is spent.
+
+    The phase ends when the counter passes `phase_ends[phase]` of
+    `TOKEN_BUDGET`. Before an early phase (understand, checklist) is called
+    spent, one probe looks for the files that show later work: checklist.md
+    (checklist), and package.py or a deliverable written since the start
+    (draft). The note names the phase the budget has reached, which becomes
+    the current one, so there is at most one note per phase in a task.
+
+    Returns:
+      The note, or "" when the phase still has share left.
+    """
+    draft = PHASES.index("draft")
+    used = self.input_used / TOKEN_BUDGET
+    if self.phase >= len(PHASES) - 1 or used < self.phase_ends[self.phase]:
+      return ""
+    if self.phase < draft:
+      script = f"{WORK}/{PACKAGE_SCRIPT}"
+      listed = f"{WORK}/checklist.md"
+      found = await self.probe([listed, script] + self.deliverables)
+      if found is not None:
+        self.remember(found["mtimes"])
+        mtimes, start = found["mtimes"], self.started + found["offset"] - 1
+        if mtimes[listed] is not None:
+          self.move_phase(PHASES.index("checklist"), "files")
+        if mtimes[script] is not None or any(
+            mtimes[p] is not None and mtimes[p] >= start
+            for p in self.deliverables
+        ):
+          self.move_phase(draft, "files")
+      if used < self.phase_ends[self.phase]:
+        return ""
+    spent = PHASES[self.phase]
+    target = next(
+        (
+            n
+            for n in range(self.phase + 1, len(PHASES))
+            if self.phase_ends[n] > used
+        ),
+        len(PHASES) - 1,
+    )
+    self.move_phase(target, "note")
+    self.phase_notes += 1
+    return (
+        f"[Phase budget: {round(used * 100)} % of your model budget is used,"
+        f" past the share planned for {PHASE_PLAN[spent]}. Move on to"
+        f" {PHASES[target]}: {PHASE_ASK[PHASES[target]]}.]"
     )
 
   async def notes_check(self) -> str:

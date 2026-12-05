@@ -223,6 +223,8 @@ class AgentCase(unittest.IsolatedAsyncioTestCase):
         mock.patch.object(serve, "TOKEN_BUDGET", 0),
         # off unless a test turns it on (test_deliverable_check)
         mock.patch.object(serve, "DELIVERABLE_CHECK", False),
+        # off unless a test turns it on (test_phases)
+        mock.patch.object(serve, "PHASE_SHARES", None),
         # the agent's work folder, in place of /tmp/work
         mock.patch.object(serve, "WORK", os.path.join(self.root, "work")),
     ]
