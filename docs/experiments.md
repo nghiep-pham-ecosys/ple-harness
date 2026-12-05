@@ -101,3 +101,26 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
   most; with the switch on that round has 10 model calls, then the summary call. The reviewer call counts toward
   `TOKEN_BUDGET` (`review` in `serve.log`): at most 3 parts of 5,000 characters plus its prompt (about 4,500 tokens
   in) and 8,000 tokens out; it is skipped without a checklist or when the budget or time cannot pay for it and a turn.
+
+## 2026-12-05 dev run B1 (option B, first arm)
+
+- Harness `eed6740` (H1-H6, H8 view_image, I2 read_doc, I3 deliverable check, I4 phase budgets; I5 off), effort high,
+  `TOKEN_BUDGET` 10 M, `--no-export`, 5 design tasks, 2 at a time, new GCP account, final1 disk (images reused).
+  kit check: all stages pass (mcp stage 55,434 input tokens against 22,972 on `49acfee`). Run 05:05-06:19 UTC.
+
+| Task | B1 score | B1 input M (cached %) | calls | max prompt k | final1 score | final1 input M | final1 max k |
+|---|---|---|---|---|---|---|---|
+| cooling-water-flush-plan | 0.192 | 8.2 (87) | 160 | 112 | 0.000 | 9.5 | 154 |
+| data-hall-device-takeoff | 0.000 (valid 1) | 10.2 (67) | 201 | 100 | 0.000 (valid 0, NO_TAKEOFF) | 16.3 | 147 |
+| fire-solve-convergence | 0.310 | 4.8 (53) | 95 | 92 | 0.295 | 5.2 | 111 |
+| landscape-sheet-revision | 0.390 | 2.5 (82) | 45 | 92 | 0.922 | 3.3 | 99 |
+| wind-diaphragm-shear | 0.122 | 8.8 (87) | 176 | 92 | 0.175 | 12.9 | 181 |
+| **Total** | **1.014** | **34.5** | | | **1.391** | **47.1** | |
+
+- Mechanics: input tokens -27 % on the same tasks; the counted budget held (device-takeoff stopped at 10.2 M);
+  max prompt 92-112 k against 99-181 k; both packaging failures of final1 now grade a valid deliverable
+  (cooling-water scores for the first time in 4 runs). view_image used in 4 tasks (47 calls in device-takeoff),
+  read_doc in 4, I3 found 0 problems in 4 tasks.
+- Score: points per M input tokens equal (0.0294 vs 0.0295). landscape-sheet-revision fell 0.922 → 0.390 on the
+  judge-graded rubric; it moved 0.571 → 0.922 between run 2 and final1, so single-run noise is the first suspect.
+- Cost: about 0.45 M VND at 13,000 VND per M *(verify on the Console after ~24 h)*.
