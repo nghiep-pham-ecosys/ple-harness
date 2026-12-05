@@ -241,7 +241,7 @@ do_launch() {
   start_vm
   # systemd-run --user under linger: the unit outlives the ssh session (setsid nohup did not)
   ssh_vm "loginctl show-user \"\$USER\" -p Linger | grep -q yes || sudo loginctl enable-linger \"\$USER\"; \
-systemd-run --user --collect --unit $unit -p StandardOutput=append:\$HOME/$RUN_NAME.log \
+systemd-run --user --collect --unit $unit ${C_TASKS:+-E C_TASKS=$C_TASKS} -p StandardOutput=append:\$HOME/$RUN_NAME.log \
 -p StandardError=append:\$HOME/$RUN_NAME.log ${args[*]} && sleep 20 && systemctl --user is-active $unit; \
 tail -15 \$HOME/$RUN_NAME.log"
 }
