@@ -24,19 +24,25 @@ OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 `COMPACT_AT_TOKENS` (default `150000`), `COMPACT_TARGET_TOKENS` (default
 `60000`: compaction cuts the prompt down to it in one pass), `TOKEN_BUDGET`
-(default `0`, no limit) and `REASONING_EFFORT` (default `max` for Claude, GLM,
-GPT-6 and DeepSeek-V4, `high` for other models).
+(default `0`, no limit), `REASONING_EFFORT` (default `max` for Claude, GLM,
+GPT-6 and DeepSeek-V4, `high` for other models), `VIEW_IMAGE` (default `0`;
+`1` adds the `view_image` tool, which shows the model a PNG or JPEG as image
+input, for models and endpoints that take images) and `VIEW_IMAGE_MAX_SIDE`
+(default `1568`: the longest side, in pixels, of an image sent).
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import bisect
+import functools
 import json
 import os
 import posixpath
 import re
 import shlex
+import struct
 import sys
 import time
 import types
@@ -99,6 +105,53 @@ ARGUMENT_CUT_MARK = " [... cut to save context ...]"
 REASONING_FIELDS = ("reasoning_content", "reasoning")
 # The agent's work folder (system prompt): notes.md and checklist.md
 WORK = "/tmp/work"
+# view_image (VIEW_IMAGE=1): a PNG or JPEG goes to the model as image input in
+# a user message after the tool results (Chat Completions takes images only
+# there), downscaled in the task container to VIEW_IMAGE_MAX_SIDE pixels on its
+# longest side, and kept in view for IMAGE_KEEP_CALLS model calls, IMAGE_KEEP at
+# most at a time. Endpoints that refuse images turn the tool off (remedy()).
+VIEW_IMAGE = os.environ.get("VIEW_IMAGE", "0").strip().lower() in (
+    "1", "true", "yes", "on"
+)
+VIEW_IMAGE_MAX_SIDE = int(os.environ.get("VIEW_IMAGE_MAX_SIDE", "1568"))
+VIEW_IMAGE_BYTES = 3_000_000  # the most bytes one image may send (base64: +1/3)
+IMAGE_KEEP = 3
+IMAGE_KEEP_CALLS = 10
+# downscaled copies go here, outside WORK so they do not count as progress
+VIEW_DIR = "/tmp/view_image"
+# the input tokens an image is estimated at when the endpoint reports no usage
+# (Gemini 2 counts 258 per 768-pixel tile); an image of unknown size counts as
+# IMAGE_TOKENS_UNKNOWN
+IMAGE_TILE = 768
+IMAGE_TILE_TOKENS = 258
+IMAGE_TOKENS_UNKNOWN = 1_548
+IMAGE_REMOVED = (
+    "[image removed to save context; what you read from it belongs in"
+    " /tmp/work/notes.md; call view_image again if you need it]"
+)
+# How endpoints word a refusal of image input
+IMAGE_REFUSED = re.compile(r"image|vision|multi-?modal", re.I)
+# Runs in the task container: python3 with Pillow, else ImageMagick. Writes a
+# PNG (a JPEG when the PNG is over the byte cap) with transparency on white.
+SHRINK_SCRIPT = """
+import os, sys
+from PIL import Image
+Image.MAX_IMAGE_PIXELS = None
+src, dst, side, cap = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+im = Image.open(src)
+im.draft("RGB", (side, side))
+im.thumbnail((side, side))
+if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+  im = im.convert("RGBA")
+  back = Image.new("RGB", im.size, "white")
+  back.paste(im, mask=im.getchannel("A"))
+  im = back
+elif im.mode not in ("RGB", "L"):
+  im = im.convert("RGB")
+im.save(dst, "PNG", optimize=True)
+if os.path.getsize(dst) > cap:
+  im.save(dst, "JPEG", quality=85)
+"""
 # characters of notes.md and checklist.md put in place of dropped turns
 NOTES_INSERT_CHARS = 6_000
 CHECKLIST_INSERT_CHARS = 3_000
@@ -210,7 +263,7 @@ client = openai.AsyncOpenAI(
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+starts in {workdir}), read_file, write_file and edit_file{view}. The container has no internet access.{mcp}
 
 How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
@@ -237,6 +290,9 @@ you have rather than start new work.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
+
+VIEW_SYSTEM = """, and view_image, which shows you a PNG or JPEG (a drawing, plot or scanned \
+page) as an image: look at drawings with it rather than printing their pixels as text"""
 
 MCP_DIRECT = """
 
@@ -330,6 +386,18 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
+VIEW_TOOL = tool(
+    "view_image",
+    "Look at a PNG or JPEG file in the task container (a drawing, plot or"
+    " scanned page): it is shown to you as an image after the tool results,"
+    f" at most {VIEW_IMAGE_MAX_SIDE} pixels on its longest side. Convert a PDF"
+    " page or another format to PNG first; to read small text, crop the region"
+    " to a new PNG with code and view that. An image stays in view for"
+    f" {IMAGE_KEEP_CALLS} model calls, {IMAGE_KEEP} at most at a time: record"
+    " what you read in /tmp/work/notes.md.",
+    ["path"],
+    path={"type": "string"},
+)
 MCP_TOOLS = [
     tool(
         "mcp_find",
@@ -370,8 +438,89 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
   )
 
 
+def image_size(data: bytes) -> tuple[str, int, int] | None:
+  """Reads the type and size of a PNG or JPEG image from its bytes.
+
+  Args:
+    data: The file's bytes (a PNG needs only its first 24).
+
+  Returns:
+    `(mime type, width, height)`, or None if `data` is not a PNG or JPEG.
+  """
+  if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+    width, height = struct.unpack(">II", data[16:24])
+    return "image/png", width, height
+  if data[:2] != b"\xff\xd8":
+    return None
+  n = 2
+  while n + 4 <= len(data):
+    if data[n] != 0xFF:
+      return None
+    marker = data[n + 1]
+    if marker == 0xFF:  # fill byte
+      n += 1
+      continue
+    if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:  # no length
+      n += 2
+      continue
+    (length,) = struct.unpack(">H", data[n + 2:n + 4])
+    # start of frame: every SOFn but DHT (C4), JPG (C8) and DAC (CC)
+    if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+      if n + 9 > len(data):
+        return None
+      height, width = struct.unpack(">HH", data[n + 5:n + 9])
+      return "image/jpeg", width, height
+    n += 2 + length
+  return None
+
+
+def image_tokens(width: int, height: int) -> int:
+  """Estimates an image's input tokens: `IMAGE_TILE_TOKENS` per tile.
+
+  Args:
+    width: Width in pixels.
+    height: Height in pixels.
+
+  Returns:
+    The estimate (one tile for an image within half a tile each way).
+  """
+  if width <= IMAGE_TILE // 2 and height <= IMAGE_TILE // 2:
+    return IMAGE_TILE_TOKENS
+  return (
+      -(-width // IMAGE_TILE) * -(-height // IMAGE_TILE) * IMAGE_TILE_TOKENS
+  )
+
+
+@functools.lru_cache(maxsize=32)
+def url_tokens(url: str) -> int:
+  """Estimates the input tokens of an image part's `data:` URL."""
+  head, _, data = url.partition(";base64,")
+  if not head.startswith("data:image/") or not data:
+    return IMAGE_TOKENS_UNKNOWN
+  try:
+    found = image_size(base64.b64decode(data))
+  except ValueError:
+    found = None
+  return image_tokens(found[1], found[2]) if found else IMAGE_TOKENS_UNKNOWN
+
+
+def is_image(part: Any) -> bool:
+  """Returns whether a content part is an image."""
+  return isinstance(part, dict) and part.get("type") == "image_url"
+
+
+def part_tokens(part: dict[str, Any]) -> int:
+  """Estimates the input tokens of an image content part."""
+  image = part.get("image_url")
+  url = image.get("url") if isinstance(image, dict) else image
+  return url_tokens(url) if isinstance(url, str) else IMAGE_TOKENS_UNKNOWN
+
+
 def message_chars(message: dict[str, Any]) -> int:
   """Returns the JSON length of `message`, as `estimate_prompt_tokens` counts it.
+
+  An image part counts as 4 characters per estimated token (`image_tokens`)
+  rather than its base64 length.
 
   Args:
     message: One conversation message.
@@ -379,9 +528,48 @@ def message_chars(message: dict[str, Any]) -> int:
   Returns:
     Characters of the message's JSON, `output_items` left out.
   """
-  return len(
-      json.dumps({k: v for k, v in message.items() if k != "output_items"})
-  )
+  m = {k: v for k, v in message.items() if k != "output_items"}
+  content, extra = m.get("content"), 0
+  if isinstance(content, list) and any(is_image(p) for p in content):
+    extra = 4 * sum(part_tokens(p) for p in content if is_image(p))
+    m["content"] = [{"type": "image_url"} if is_image(p) else p for p in content]
+  return len(json.dumps(m)) + extra
+
+
+def strip_images(
+    message: dict[str, Any], parts: Any = None, text: str = IMAGE_REMOVED
+) -> bool:
+  """Puts `text` in place of image parts of `message`.
+
+  A message left with text parts only gets that text as a plain string.
+
+  Args:
+    message: The message to change in place.
+    parts: The image parts to remove (default: all of them).
+    text: What replaces each part.
+
+  Returns:
+    `True` if a part was removed.
+  """
+  content = message.get("content")
+  if not isinstance(content, list):
+    return False
+  out, changed = [], False
+  for p in content:
+    if is_image(p) and (parts is None or any(p is q for q in parts)):
+      out.append({"type": "text", "text": text})
+      changed = True
+    else:
+      out.append(p)
+  if not changed:
+    return False
+  if any(is_image(p) for p in out):
+    message["content"] = out
+  else:
+    message["content"] = "\n".join(
+        str(p.get("text", "")) for p in out if isinstance(p, dict)
+    )
+  return True
 
 
 def short_arguments(text: str) -> str:
@@ -682,7 +870,15 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):  # text and image parts
+        content = [
+            {"type": "input_image", "image_url": p["image_url"]["url"]}
+            if is_image(p)
+            else {"type": "input_text", "text": p.get("text", "")}
+            for p in content
+        ]
+      items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -1006,6 +1202,16 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    # view_image: on with VIEW_IMAGE until an endpoint refuses images
+    self.view = VIEW_IMAGE
+    if self.view:
+      self.tools.append(VIEW_TOOL)
+    # (text, image part) of this turn's view_image calls, shown after its
+    # tool results
+    self.pending_images: list[tuple[str, dict[str, Any]]] = []
+    # (self.calls when shown, message, image part) of the images in view
+    self.images: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    self.viewed = 0  # view_image copies made (file names under VIEW_DIR)
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1027,6 +1233,7 @@ class Agent:
             "role": "system",
             "content": SYSTEM.format(
                 workdir=self.session.workdir,
+                view=VIEW_SYSTEM if self.view else "",
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
             ),
@@ -1136,6 +1343,8 @@ class Agent:
       ):
         self.compacted, self.notes_shown_at = False, self.calls
         self.messages[-1]["content"] += "\n" + await self.notes_check()
+      # last, so the notes above go to a tool result's text
+      self.show_images()
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1366,11 +1575,43 @@ class Agent:
           or self.cut_unread()
       )
     return (
-        self.use_responses(error)
+        self.drop_images(error)
+        or self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
         or self.shrink_output(error)
     )
+
+  def drop_images(self, error: str) -> bool:
+    """Removes every image and turns view_image off if `error` refuses images.
+
+    Args:
+      error: Error message string from a 400 `APIStatusError`.
+
+    Returns:
+      `True` if images were sent, `error` names them, and they are now gone.
+    """
+    if not IMAGE_REFUSED.search(error):
+      return False
+    text = (
+        "[image not shown: the model endpoint does not take images, so"
+        " view_image is off]"
+    )
+    changed = False
+    for m in self.messages:
+      changed = strip_images(m, text=text) or changed
+    if not changed:
+      return False
+    self.images, self.pending_images, self.view = [], [], False
+    self.tools = [
+        t for t in self.tools if t["function"]["name"] != "view_image"
+    ]
+    print(
+        f"view_image: off, the endpoint refuses images ({error[:200]})",
+        file=sys.stderr,
+        flush=True,
+    )
+    return True
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -1527,7 +1768,8 @@ class Agent:
     """Estimates prompt token count at four JSON characters per token.
 
     Skips `output_items`, which repeat a Responses API turn's text and calls
-    plus encrypted reasoning whose length does not track its token count.
+    plus encrypted reasoning whose length does not track its token count, and
+    counts an image at its `image_tokens` estimate (`message_chars`).
 
     Args:
       messages: The messages to measure (default `self.messages`).
@@ -1537,7 +1779,7 @@ class Agent:
     """
     return (
         sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
+            message_chars(m)
             for m in (self.messages if messages is None else messages)
         )
         // 4
@@ -1804,6 +2046,7 @@ class Agent:
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          **({"view_image": self.view_image} if self.view else {}),
       }.get(name)
       return (
           clip(await handler(**args))
@@ -1870,6 +2113,10 @@ class Agent:
       Decoded file contents, or a notice if the file is binary or empty.
     """
     data = await self.session.read_file(self.path(path))
+    if self.view and image_size(data):
+      return (
+          f"{path} is an image ({len(data)} bytes); look at it with view_image"
+      )
     if b"\0" in data[:8192]:
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
@@ -1925,6 +2172,145 @@ class Agent:
     )
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
+  async def view_image(self, path: str) -> str:
+    """Queues an image file to be shown to the model after the tool results.
+
+    A PNG or JPEG within `VIEW_IMAGE_MAX_SIDE` pixels and `VIEW_IMAGE_BYTES`
+    goes as it is. A larger one, or another format, is downscaled to a PNG in
+    the task container (`shrink`). If that fails, a PNG or JPEG within the
+    byte cap goes as it is, with a note.
+
+    Args:
+      path: The image file in the task container.
+
+    Returns:
+      What is shown, or an error message.
+    """
+    if len(self.pending_images) >= IMAGE_KEEP:
+      return (
+          f"error: at most {IMAGE_KEEP} images per turn; view the others after"
+          " this turn"
+      )
+    src = self.path(path)
+    data, why = None, ""
+    try:
+      data = await self.session.read_file(src)
+    except taskbridge.TaskError as exc:
+      why = str(exc)
+    found = image_size(data) if data is not None else None
+    note = ""
+    if not (
+        found
+        and max(found[1:]) <= VIEW_IMAGE_MAX_SIDE
+        and len(data) <= VIEW_IMAGE_BYTES
+    ):
+      shrunk = await self.shrink(src)
+      if shrunk:
+        data, found = shrunk
+        note = ", downscaled"
+      elif data is None:
+        return f"error: {why}"
+      elif not found:
+        return (
+            f"error: {path} is not a PNG or JPEG file, and it could not be"
+            " converted here (python3 with Pillow or ImageMagick is needed);"
+            " write a PNG of it with code, then view that"
+        )
+      elif len(data) > VIEW_IMAGE_BYTES:
+        return (
+            f"error: {path} is {found[1]}x{found[2]} px and {len(data)} bytes,"
+            f" over the {VIEW_IMAGE_BYTES}-byte limit, and it could not be"
+            " downscaled here (python3 with Pillow or ImageMagick is needed);"
+            " write a smaller PNG, or a crop, with code and view that"
+        )
+      else:
+        note = ", not downscaled: no Pillow or ImageMagick in the container"
+    mime, width, height = found
+    url = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+    self.pending_images.append((
+        f"[view_image {path}: {width}x{height} px{note}]",
+        {"type": "image_url", "image_url": {"url": url}},
+    ))
+    print(
+        f"view_image: {path} {width}x{height} px, {len(data)} bytes, about"
+        f" {image_tokens(width, height)} tokens{note}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return (
+        f"{path} ({width}x{height} px{note}) is shown to you as an image after"
+        f" the tool results, for the next {IMAGE_KEEP_CALLS} model calls."
+    )
+
+  async def shrink(self, src: str) -> tuple[bytes, tuple[str, int, int]] | None:
+    """Downscales `src` to a PNG (or JPEG) in the task container and reads it.
+
+    Uses python3 with Pillow (`SHRINK_SCRIPT`), else ImageMagick, and writes
+    the copy under `VIEW_DIR`.
+
+    Args:
+      src: The image file in the task container.
+
+    Returns:
+      `(bytes, image_size(bytes))` of a copy within `VIEW_IMAGE_MAX_SIDE` and
+      `VIEW_IMAGE_BYTES`, or None if that failed.
+    """
+    self.viewed += 1
+    q, side = shlex.quote, VIEW_IMAGE_MAX_SIDE
+    dst = f"{VIEW_DIR}/{self.viewed}.img"
+    magick = (
+        f"{q(src + '[0]')} -background white -alpha remove -alpha off -resize"
+        f" {q(f'{side}x{side}>')} png:{q(dst)}"
+    )
+    command = (
+        f"mkdir -p {q(VIEW_DIR)} && {{ python3 -c {q(SHRINK_SCRIPT)} {q(src)}"
+        f" {q(dst)} {side} {VIEW_IMAGE_BYTES} || magick {magick} || convert"
+        f" {magick}; }}"
+    )
+    try:
+      result = await self.session.exec(command, 60)
+      if result.get("exit_code") != 0:
+        raise RuntimeError(str(result.get("output") or "")[-300:])
+      data = await self.session.read_file(dst)
+    except (taskbridge.TaskError, OSError, RuntimeError, ValueError) as exc:
+      await self.session.log(f"view_image: downscaling {src} failed: {exc}")
+      return None
+    found = image_size(data)
+    if (
+        not found
+        or max(found[1:]) > VIEW_IMAGE_MAX_SIDE
+        or len(data) > VIEW_IMAGE_BYTES
+    ):
+      await self.session.log(f"view_image: the copy of {src} is unusable")
+      return None
+    return data, found
+
+  def show_images(self) -> None:
+    """Adds this turn's images as one user message and retires old ones.
+
+    An image leaves the conversation (`IMAGE_REMOVED` in its place) after
+    `IMAGE_KEEP_CALLS` model calls, or when `IMAGE_KEEP` newer ones are in
+    view.
+    """
+    if self.pending_images:
+      content = []
+      for text, part in self.pending_images:
+        content += [{"type": "text", "text": text}, part]
+      message = {"role": "user", "content": content}
+      self.messages.append(message)
+      self.images += [(self.calls, message, p) for _, p in self.pending_images]
+      self.pending_images = []
+    kept = []
+    for n, (shown, message, part) in enumerate(self.images):
+      if (
+          len(self.images) - n <= IMAGE_KEEP
+          and self.calls - shown < IMAGE_KEEP_CALLS
+      ):
+        kept.append((shown, message, part))
+      else:
+        strip_images(message, [part])
+    self.images = kept
+
   def unread(self) -> list[dict[str, Any]]:
     """Returns tool result messages appended after the last assistant turn.
 
@@ -1942,8 +2328,9 @@ class Agent:
 
     In order, stopping once the prompt fits: (1) drop reasoning text from
     every assistant turn but the newest (signature fields stay); (2) cut old
-    tool results and old tool-call arguments over `CUT_CHARS` characters,
-    oldest first, outside the `KEEP_RECENT_RESULTS` newest results; (3) drop
+    tool results and old tool-call arguments over `CUT_CHARS` characters, and
+    old images, oldest first, outside the `KEEP_RECENT_RESULTS` newest
+    results; (3) drop
     the oldest turns and put `/tmp/work/notes.md` and `checklist.md` in their
     place (one notes call writes notes.md when it is empty; a failed notes
     call is never repeated); (4) cut the newest read results too. Unread tool
@@ -2002,6 +2389,8 @@ class Agent:
   def cut_old(self, limit: int, recent: bool = False) -> bool:
     """Cuts read tool results and tool-call arguments, oldest first.
 
+    Images shown before the cut point go too (`IMAGE_REMOVED` in their place).
+
     Args:
       limit: Stop once the messages' estimate is at or below this many tokens.
       recent: Whether to go past the `KEEP_RECENT_RESULTS` newest results, up
@@ -2036,6 +2425,8 @@ class Agent:
         if id(m) in unread or len(m.get("content") or "") <= CUT_CHARS:
           continue
         m["content"] = m["content"][:CUT_KEEP] + RESULT_CUT_MARK
+      elif m["role"] == "user":
+        strip_images(m)
       elif m["role"] == "assistant":
         for c in m.get("tool_calls") or []:
           function = c.get("function") or {}
@@ -2364,7 +2755,8 @@ class Agent:
     Returns:
       Tokens (characters / 4) of the system prompt, the task, other user
       messages, assistant text, tool-call arguments, reasoning, other
-      assistant fields (signatures and provider fields), and tool results.
+      assistant fields (signatures and provider fields), tool results, and
+      images (at their `image_tokens` estimate).
     """
     f = dict.fromkeys(
         (
@@ -2376,11 +2768,19 @@ class Agent:
             "reasoning",
             "extra",
             "results",
+            "images",
         ),
         0,
     )
     for n, m in enumerate(self.messages):
       role, content = m["role"], m.get("content")
+      if isinstance(content, list):
+        f["images"] += 4 * sum(part_tokens(p) for p in content if is_image(p))
+        content = "".join(
+            str(p.get("text", ""))
+            for p in content
+            if isinstance(p, dict) and not is_image(p)
+        )
       if n == 0 and role == "system":
         f["system"] += len(str(content or ""))
       elif n == 1:

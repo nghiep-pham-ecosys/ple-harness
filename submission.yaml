@@ -28,3 +28,7 @@ env:
   # final run 1 every task above 12 M scored 0.275 or less, and with compaction that holds 10 M buys about the work
   # 14.7 M did there (docs/design-2026-12-05.md, decision 4)
   TOKEN_BUDGET: "10000000"
+  # H8: the view_image tool shows the model a PNG or JPEG as image input (downscaled to VIEW_IMAGE_MAX_SIDE, default
+  # 1568 px). kit/model_proxy (LiteLLM 1.90.0, vertex_ai/gemini-*) turns a data-URL image_url part of a user message
+  # into Gemini inline_data, so images reach Vertex; an endpoint that refuses images turns the tool off by itself
+  VIEW_IMAGE: "1"
