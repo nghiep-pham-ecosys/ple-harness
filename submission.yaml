@@ -42,3 +42,7 @@ env:
   # phase, the harness tracks the phase from tool activity and moves the agent on with a note when a share is spent
   # (off by default in serve.py)
   PHASE_BUDGETS: "understand=0.10,checklist=0.05,draft=0.12,compute=0.43,verify=0.12,package=0.18"
+  # I5 (ple-harness#15): reviewer pass before the final answer, off for the first dev run; "1" adds one model call
+  # (counted in TOKEN_BUDGET, at most ~4,500 tokens in and 8,000 out) that sees only checklist.md, the file list and
+  # the last check output, and returns unmet items with the deliverable check's note in the same single round
+  REVIEW_PASS: "0"

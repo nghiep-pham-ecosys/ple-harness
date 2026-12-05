@@ -94,3 +94,10 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
   passes, one note names the phase the budget reached and what to do there (5 notes at most per task); a turn that
   already got an H4, H5 or H6 note holds the phase note back to the next turn. A `phase:` line in `serve.log` marks
   each change with the call and tokens used, so a dev run gives tokens per phase.
+- I5 (ple-harness#15): `REVIEW_PASS` (off by default in `serve.py`; `"0"` in `submission.yaml`): at the first answer
+  without a tool call, after the I3 deliverable check, one model call without tools sees only `checklist.md`, the
+  file list with sizes and the last check output (the agent's last check command or check tool, and I3's findings)
+  and names the unmet checklist items. Its note and I3's go back in one message, once, so the two add one round at
+  most; with the switch on that round has 10 model calls, then the summary call. The reviewer call counts toward
+  `TOKEN_BUDGET` (`review` in `serve.log`): at most 3 parts of 5,000 characters plus its prompt (about 4,500 tokens
+  in) and 8,000 tokens out; it is skipped without a checklist or when the budget or time cannot pay for it and a turn.

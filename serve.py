@@ -38,7 +38,11 @@ its first draft, and returns the problems to the model; `0` turns it off) and
 `PHASE_BUDGETS` (default `0`, off; with `TOKEN_BUDGET`, `1` or a list such as
 `understand=0.1,checklist=0.05,draft=0.12,compute=0.43,verify=0.12,package=0.18`
 gives each phase of the work a share of the budget, tracks the phase from tool
-activity, and moves the agent on with a note when a phase's share is spent).
+activity, and moves the agent on with a note when a phase's share is spent)
+and `REVIEW_PASS` (default `0`, off; `1` adds one reviewer call before the
+model may finish: it sees only `/tmp/work/checklist.md`, the file list with
+sizes and the last check output, names the checklist items they do not show as
+met, and its note goes back to the model with the deliverable check's, once).
 """
 
 from __future__ import annotations
@@ -647,6 +651,40 @@ def check(path):
 
 print(json.dumps({p: check(p) for p in json.loads(sys.argv[1])}))
 """
+# Reviewer pass (REVIEW_PASS, off by default): at the first answer without a
+# tool call, after the deliverable check, one extra model call without tools
+# sees only checklist.md, the file list with sizes and the last check output
+# (the agent's last check command and the deliverable check's findings), and
+# names the checklist items they do not show as met. Its note and the
+# deliverable check's go back to the model together in one message, once; the
+# model then has REVIEW_FIX_CALLS model calls to fix them or state them, and its
+# next answer without a tool call ends the run. The reviewer call counts toward
+# TOKEN_BUDGET. Its prompt holds REVIEW_SYSTEM and three parts of at most
+# REVIEW_PART_CHARS characters each (about 4,500 tokens at four characters per
+# token), and its output is capped at REVIEW_OUTPUT_TOKENS.
+REVIEW_PASS = os.environ.get("REVIEW_PASS", "0").strip().lower() in (
+    "1", "true", "yes", "on"
+)
+REVIEW_PART_CHARS = 5_000
+REVIEW_OUTPUT_TOKENS = 8_000
+REVIEW_FIX_CALLS = 10
+REVIEW_FILES = 300  # file list lines read from the container
+REVIEW_ITEMS = 10  # unmet items passed on
+REVIEW_ITEM_CHARS = 300
+# a check the agent ran: a check script, an assert, or a task tool so named
+CHECK_TOOL_RE = re.compile(r"verif|validat|check|test", re.I)
+REVIEW_SYSTEM = """You review an engineering agent's work before it reports that it is done. You see only three \
+things: the agent's checklist (/tmp/work/checklist.md), the files it produced with their sizes in bytes, and the \
+output of its last check. You cannot run anything or open any file.
+
+For each item of the checklist (each deliverable and each hard requirement), decide whether what you see shows that \
+it is met: the file exists, is not trivially small, and a check output covers the requirement and passed. An item no \
+check covered, a check that failed, a missing or empty file, or a check output that contradicts the item is unmet.
+
+Answer with one line per unmet item, at most 10, most important first, each in this form:
+UNMET: <the checklist item, short> - <what is missing, failed or not shown>
+If every item is shown as met, answer with the single line ALL MET. Write nothing else."""
+UNMET_RE = re.compile(r"^\s*(?:[-*]|\d+[.)])?\s*\**UNMET\**\s*[:\-]\s*(.+)$", re.I)
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -1853,6 +1891,13 @@ class Agent:
     # found it: its first draft as far as the harness knows
     self.drafts: dict[str, tuple[int, int]] = {}
     self.final_checked = False  # the deliverable check runs once
+    # the deliverable check's log line and problems, for the reviewer
+    self.final_report = ""
+    self.reviewed = False  # the reviewer pass runs once
+    # (self.calls, what ran, its output) of the agent's last check
+    self.last_check: tuple[int, str, str] | None = None
+    # self.calls at which the round after the final notes ends (0: none)
+    self.fix_until = 0
     self.last_write_call = 0  # self.calls when a watched file was last written
     self.budget_noted: set[float] = set()  # BUDGET_NOTES shares already shown
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
@@ -1944,6 +1989,11 @@ class Agent:
         return await self.finish(
             "The model budget for this task is used up. Your deliverables are graded as they are now."
         )
+      if self.fix_until and self.calls >= self.fix_until:
+        return await self.finish(
+            "The calls for fixing what the final check and review found are"
+            " used up."
+        )
       try:
         reply = await self.complete(head=head)
       except OutOfTime:
@@ -1977,11 +2027,17 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
-          note = await self.deliverable_check()
+          # The deliverable check (I3) runs first, the reviewer (I5) after it
+          # and sees its findings; their notes go back in one message, once,
+          # so the two never add more than one round. Both are spent here:
+          # the next answer without a tool call ends the run.
+          notes = [await self.deliverable_check(), await self.review()]
+          note = "\n\n".join(n for n in notes if n)
           if note:
-            # once: the next answer without a tool call ends the run
             nudges = 0
             self.messages.append({"role": "user", "content": note})
+            if REVIEW_PASS:
+              self.fix_until = self.calls + REVIEW_FIX_CALLS
             continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
@@ -2007,6 +2063,8 @@ class Agent:
             and self.watched(self.path(str(args.get("path", ""))))
         ):
           self.last_write_call = self.calls
+        if REVIEW_PASS and isinstance(args, dict):
+          self.note_check(call["name"], args, result)
         if self.phases and isinstance(args, dict):
           self.move_phase(
               phase_of(
@@ -2508,6 +2566,8 @@ class Agent:
       tool_choice: str,
       reserve: float,
       head: str | None = None,
+      tools: list[dict[str, Any]] | None = None,
+      output: int | None = None,
   ) -> Reply:
     """Streams a single chat completion call up to `reserve` seconds before end.
 
@@ -2519,6 +2579,10 @@ class Agent:
       tool_choice: OpenAI `tool_choice` setting (`"auto"` or `"none"`).
       reserve: Seconds to hold back before the session deadline.
       head: Prefix text from an earlier truncated response, or `None`.
+      tools: The tools to offer (default `self.tools`); an empty list sends
+        neither tools nor `tool_choice`.
+      output: A lower output token limit for this call (the reviewer's); it
+        leaves `max_output` as it was.
 
     Returns:
       The accumulated `Reply` instance.
@@ -2528,22 +2592,26 @@ class Agent:
       asyncio.CancelledError: If the task is cancelled during streaming.
     """
     left = self.session.time_left()
-    self.max_output = self.output_limit()
+    if output is None:
+      self.max_output = limit = self.output_limit()
+    else:
+      limit = min(output, self.output_limit())
+    tools = self.tools if tools is None else tools
+    offered = {"tools": tools, "tool_choice": tool_choice} if tools else {}
     reply = Reply()
 
     async def read():
       if self.responses:
-        await self.respond(reply, messages, tool_choice)
+        await self.respond(reply, messages, tool_choice, tools, limit)
         return
       stream = await client.chat.completions.create(
           model=MODEL,
           messages=marked(messages),
-          tools=self.tools,
-          tool_choice=tool_choice,
           stream=True,
           stream_options={"include_usage": True},
+          **offered,
           **self.effort,
-          **{self.token_limit: self.max_output},
+          **{self.token_limit: limit},
       )
       async for chunk in stream:
         reply.usage = chunk.usage or reply.usage
@@ -2590,7 +2658,12 @@ class Agent:
     return reply
 
   async def respond(
-      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+      self,
+      reply: Reply,
+      messages: list[dict[str, Any]],
+      tool_choice: str,
+      tools: list[dict[str, Any]] | None = None,
+      limit: int | None = None,
   ) -> None:
     """Streams a single Responses API call into `reply`.
 
@@ -2604,24 +2677,34 @@ class Agent:
       reply: The `Reply` to populate as events arrive.
       messages: Conversation message list to send.
       tool_choice: `"auto"` or `"none"`.
+      tools: The tools to offer (default `self.tools`); an empty list sends
+        neither tools nor `tool_choice`.
+      limit: The output token limit (default `max_output`).
 
     Raises:
       StreamCut: If the stream reports a transient error.
       StreamBadRequest: If the stream reports a non-retryable bad request.
     """
     effort = self.effort.get("reasoning_effort")
+    tools = self.tools if tools is None else tools
     stream = await client.responses.create(
         model=MODEL,
         input=response_input(messages),
-        tools=[
-            {"type": "function", **t["function"], "strict": False}
-            for t in self.tools
-        ],
-        tool_choice=tool_choice,
+        **(
+            {
+                "tools": [
+                    {"type": "function", **t["function"], "strict": False}
+                    for t in tools
+                ],
+                "tool_choice": tool_choice,
+            }
+            if tools
+            else {}
+        ),
         stream=True,
         store=False,
         include=["reasoning.encrypted_content"],
-        max_output_tokens=self.max_output,
+        max_output_tokens=self.max_output if limit is None else limit,
         **({"reasoning": {"effort": effort}} if effort else {}),
     )
     async for event in stream:
@@ -3536,7 +3619,8 @@ class Agent:
         f" {len(problems)} problems"
     )
     print(line, file=sys.stderr, flush=True)
-    await self.session.log(line + "".join(f"\n  {p}" for p in problems))
+    self.final_report = line + "".join(f"\n  {p}" for p in problems)
+    await self.session.log(self.final_report)
     if not problems:
       return ""
     listed = "\n".join(f"- {p}" for p in problems)
@@ -3547,6 +3631,157 @@ class Agent:
         " rebuild the files), open each deliverable again, then answer with"
         " your summary. If a file is right as it is, or is not a deliverable,"
         " say why in the summary. This check runs only once.]"
+    )
+
+  def note_check(self, name: str, args: dict[str, Any], result: str) -> None:
+    """Keeps a tool call's output as the last check when it ran a check.
+
+    A check is a bash command that runs a check script (`VERIFY_RE`: a
+    verify, validate, check or test script, or an assert) or pytest, or a task
+    tool whose name says it checks (`CHECK_TOOL_RE`).
+
+    Args:
+      name: The tool called.
+      args: Its parsed arguments.
+      result: Its output.
+    """
+    if name == "bash":
+      what = str(args.get("command", ""))
+      if not (
+          re.search(r"\bpytest\b", what)
+          or (RUN_CODE_RE.search(what) and VERIFY_RE.search(what))
+      ):
+        return
+    else:
+      tool = str(args.get("tool", "")) if name == "mcp_call" else name
+      if tool not in self.mcp or not CHECK_TOOL_RE.search(tool):
+        return
+      what = f"task tool {tool}"
+    self.last_check = (self.calls, what, result)
+
+  async def review_files(self) -> str:
+    """Lists the files under `WORK` and the deliverables' folders with sizes.
+
+    Returns:
+      One `<bytes> <path>` line per file (read_doc's cache left out), sorted
+      by path, then a line per missing deliverable, clipped to
+      `REVIEW_PART_CHARS`; "" when the listing failed.
+    """
+    folders = " ".join(shlex.quote(d) for d in self.watch_dirs())
+    skip = shlex.quote(f"{WORK}/{DOCS_DIR}/*")
+    command = (
+        f"find {folders} -maxdepth 4 -type f -not -path {skip}"
+        f" -printf '%s %p\\n' 2>/dev/null | sort -k2 -u | head -n {REVIEW_FILES}"
+    )
+    try:
+      result = await self.session.exec(command, 30)
+    except (taskbridge.TaskError, OSError, RuntimeError, ValueError) as exc:
+      await self.session.log(f"review: file list failed: {exc}")
+      return ""
+    lines = str(result.get("output") or "").strip().splitlines()
+    listed = {line.split(" ", 1)[-1] for line in lines}
+    lines += [f"MISSING {p}" for p in self.deliverables if p not in listed]
+    return clip("\n".join(lines), REVIEW_PART_CHARS)
+
+  def review_prompt(self, checklist: str, files: str) -> str:
+    """Builds the reviewer's user message from its three parts.
+
+    Args:
+      checklist: checklist.md's text.
+      files: The `review_files` listing.
+
+    Returns:
+      The checklist, the file list and the last check output, each clipped
+      to `REVIEW_PART_CHARS`.
+    """
+    if self.last_check:
+      at, what, output = self.last_check
+      check = f"Model call {at} of {self.calls} ran: {clip(what, 300)}\n"
+      check += clip(output, REVIEW_PART_CHARS - len(check) - 600)
+    else:
+      check = "The agent ran no check script or check tool in this task."
+    if self.final_report:
+      check += "\n\nThe harness's deliverable check: " + clip(
+          self.final_report, 500
+      )
+    return (
+        f"Checklist ({WORK}/checklist.md):\n"
+        f"{clip(checklist, REVIEW_PART_CHARS)}\n\n"
+        "Files (size in bytes, path):\n"
+        f"{files or '(the listing failed)'}\n\n"
+        f"Last check output:\n{clip(check, REVIEW_PART_CHARS)}"
+    )
+
+  async def review(self) -> str:
+    """Runs the reviewer pass once and returns its note, or "".
+
+    Called when the model answers without a tool call, after
+    `deliverable_check`. One model call without tools sees only checklist.md,
+    the file list with sizes and the last check output, and names the unmet
+    checklist items. The call counts toward `TOKEN_BUDGET` (kind `review`) and
+    is never repeated, failed or not. It is skipped without a checklist, and
+    when the budget or the time left could not pay for it and one more turn.
+
+    Returns:
+      The note that lists the unmet items, or "".
+    """
+    if not REVIEW_PASS or self.reviewed:
+      return ""
+    self.reviewed = True
+    checklist = await self.read_work("checklist.md")
+    if not checklist.strip():
+      await self.session.log("review: skipped, no checklist.md")
+      return ""
+    asked = [
+        {"role": "system", "content": REVIEW_SYSTEM},
+        {
+            "role": "user",
+            "content": self.review_prompt(checklist, await self.review_files()),
+        },
+    ]
+    need = self.estimate_prompt_tokens(asked) + self.prompt_tokens
+    left = self.session.time_left()
+    if (TOKEN_BUDGET and self.input_used + need > TOKEN_BUDGET) or (
+        left is not None and left - self.finish_margin < 60
+    ):
+      await self.session.log("review: skipped, no budget or time for it")
+      return ""
+    reply, why = None, ""
+    try:
+      reply = await self.stream(
+          asked, "none", self.finish_margin, tools=[],
+          output=REVIEW_OUTPUT_TOKENS,
+      )
+    except (openai.OpenAIError, asyncio.TimeoutError) as exc:
+      why = str(exc)[:200] or "out of time"
+    if reply is not None and (
+        reply.usage is not None or reply.finish is not None
+    ):
+      await self.count(reply, asked, "review")
+    text = visible(reply.text) if reply is not None and reply.finish else ""
+    items = [
+        clip(m.group(1).strip(), REVIEW_ITEM_CHARS)
+        for m in map(UNMET_RE.match, text.splitlines())
+        if m
+    ][:REVIEW_ITEMS]
+    line = (
+        f"review: {len(items)} unmet items (call {self.calls})"
+        if text
+        else f"review: failed ({why or 'empty or cut short'}), not repeated"
+    )
+    print(line, file=sys.stderr, flush=True)
+    await self.session.log(line + "".join(f"\n  {i}" for i in items))
+    if not items:
+      return ""
+    listed = "\n".join(f"- {i}" for i in items)
+    return (
+        "[Review before you finish: a reviewer who saw only"
+        f" {WORK}/checklist.md, the list of your files with their sizes and"
+        " the output of your last check found these checklist items not shown"
+        f" as met:\n{listed}\nFix them now and run your check again, or name"
+        " them in your summary as unmet or unchecked, with why. Do not call"
+        f" an item met unless a check showed it. You have {REVIEW_FIX_CALLS}"
+        " model calls for this; the review runs only once.]"
     )
 
   async def package_check(self, share: float) -> str:

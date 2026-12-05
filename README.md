@@ -31,8 +31,8 @@ uv run python eval/run.py ../ple-harness
 ```
 
 Harness settings are environment variables set in `submission.yaml` (`COMPACT_AT_TOKENS`,
-`COMPACT_TARGET_TOKENS`, `TOKEN_BUDGET`, `VIEW_IMAGE`, `READ_DOC`, `DELIVERABLE_CHECK`, `PHASE_BUDGETS`); the `serve.py`
-docstring lists them all.
+`COMPACT_TARGET_TOKENS`, `TOKEN_BUDGET`, `VIEW_IMAGE`, `READ_DOC`, `DELIVERABLE_CHECK`, `PHASE_BUDGETS`,
+`REVIEW_PASS`); the `serve.py` docstring lists them all.
 
 Unit tests need the packages in `requirements.txt` and call no model:
 
