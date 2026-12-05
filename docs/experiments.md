@@ -19,3 +19,27 @@ One entry per dev run: date, commit, model, tasks, score, cost, notes.
 
   About 80 % of input tokens were cache reads. Cost per task: pending the billing export (Vertex AI usage shows up within about 24 h).
 - Run 2: all 29 dev tasks on e2-standard-16 (2 slots), harness 0211ffa. Started 2026-12-03 ~15:00 +07; the first download of 26 tasks hit Hugging Face rate limits (HTTP 429) and is retrying.
+
+## 2026-12-04 final run 1 (final1)
+
+- Runner: GCE VM e2-custom-12-49152 (12 vCPU, 48 GB), 400 GB pd-standard; 2 trials at a time.
+- Harness `49acfee`, `TOKEN_BUDGET` 14,000,000, `COMPACT_AT_TOKENS` 90,000; model and judge `gemini-3.8-flash`.
+- `kit check` passed at 13:10:32 UTC on 04/12. Task image builds ran until the first trial at 21:24:15 UTC (8 h 14 min).
+  5 images did not build within 3,600 s and their tasks were not run: engineers-estimate-check,
+  footing-settlement-verification, solar-supplemental-review, solar-witness-test-package,
+  pre-application-capacity-response. 24 tasks were queued.
+- 19 trials finished by 03:03:56 UTC on 05/12 (data: `runs/final1-partial-0905/`, gitignored):
+
+| Measure | Value |
+|---|---|
+| Mean score (19 tasks) | 0.275 (run 2 on the same 19 tasks: 0.199) |
+| Input tokens | 222.4 M, of which 168.1 M cached (75.6 %) |
+| Output tokens | 3.77 M |
+| Model calls counted toward the budget | 2,307, 180.2 M input tokens |
+| Compaction notes calls (not counted) | 42.2 M input tokens |
+| Trials above 14 M input in total | 10 of 19 (largest 18.43 M) |
+| Agent time | 10.38 h in all, 8.4-72.1 min per trial |
+| Zero scores | cooling-water-flush-plan, data-hall-device-takeoff, data-hall-mep-routing, data-hall-mep-routing-offset |
+
+- Per-trial numbers, causes and the next-run design: `docs/design-2026-12-05.md`.
+- Cost: Vertex not on the Console yet (about 24 h lag).
