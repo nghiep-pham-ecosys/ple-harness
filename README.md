@@ -34,6 +34,9 @@ Harness settings are environment variables set in `submission.yaml` (`COMPACT_AT
 `COMPACT_TARGET_TOKENS`, `TOKEN_BUDGET`, `VIEW_IMAGE`, `READ_DOC`, `DELIVERABLE_CHECK`, `PHASE_BUDGETS`,
 `REVIEW_PASS`); the `serve.py` docstring lists them all.
 
+Cloud dev runs on one GCE VM (run C with export, or the `gpt-oss-120b` second model with `--no-export`) follow
+`docs/runbook-second-model.md` with `scripts/vm-second-model.sh`.
+
 Unit tests need the packages in `requirements.txt` and call no model:
 
 ```bash
