@@ -126,11 +126,7 @@ simple hand model, then refines. The agent bounded the wall demand by hand, then
 no step compares with a simple-span estimate. Its final check tested file format, not each hard constraint in every
 load case.
 
-> **[ENGINEER COMMENT: Nghiep to accept, edit or replace. 3 lines at most; delete this marker line.]**
-> Suggested: "From an engineer's view, the first hour belongs to the document conflicts: which criteria revision and
-> which seismic parameters govern changes the diaphragm force more than any refinement of the analysis model."
-> Suggested: "For a one-storey rectangular diaphragm, a simple-span beam with chords and collectors bounds the shears
-> well enough to size the deck zones; that time belonged to checking each hard constraint under every load case."
+> **Engineer's note.** From an engineer's view, the first hour belongs to the document conflicts: which criteria revision and which seismic parameters govern changes the diaphragm force more than any refinement of the analysis model. For a one-storey rectangular diaphragm, a simple-span beam with chords and collectors bounds the shears well enough to size the deck zones; that time belonged to checking each hard constraint under every load case.
 
 ## 5. Cross-model generalizability
 
