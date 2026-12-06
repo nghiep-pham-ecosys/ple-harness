@@ -1,0 +1,8 @@
+# Benchmark sandbox dumps copied into the final1 submission artifacts (commit fddaad9, tag submission-final1).
+# Keys are generated per task container, not real credentials. Allowlisted one by one; Nghiep approved 2026-12-06 (S25).
+fddaad9d0cf13cc8d8007291e64bc6abcb124087:artifacts/backfeed-energization-reply/files/app/tools/.apps_data/openproject/openproject_dump.sql:generic-api-key:10793
+fddaad9d0cf13cc8d8007291e64bc6abcb124087:artifacts/backfeed-energization-reply/files/app/tools/.apps_data/wiki_js/wiki_dump.sql:private-key:33407
+fddaad9d0cf13cc8d8007291e64bc6abcb124087:artifacts/permission-to-operate-memo/files/app/output/.helpers_cache/db_diff.txt:generic-api-key:449
+fddaad9d0cf13cc8d8007291e64bc6abcb124087:artifacts/permission-to-operate-memo/files/app/output/.helpers_cache/db_diff.txt:generic-api-key:53
+fddaad9d0cf13cc8d8007291e64bc6abcb124087:artifacts/permission-to-operate-memo/files/app/tools/.apps_data/openproject/openproject_dump.sql:generic-api-key:10798
+fddaad9d0cf13cc8d8007291e64bc6abcb124087:artifacts/permission-to-operate-memo/files/app/tools/.apps_data/wiki_js/wiki_dump.sql:private-key:33407
