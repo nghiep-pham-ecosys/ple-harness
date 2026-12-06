@@ -1,6 +1,6 @@
 # Count every token: a budget-aware agent harness for Physical-Engineering's Last Exam
 
-Commit: `[FILL AT SUBMIT: 40-character SHA of the entry commit, docs/submission-checklist.md step 4]`
+Commit: `fddaad9d0cf13cc8d8007291e64bc6abcb124087` (tag `submission-final1`, branch `submission/final1`)
 Repository: https://github.com/nghiep-pham-ecosys/ple-harness
 Harness: `49acfeea8612d0d5b5d7b658b38943ce074ef0b4` (submitted, final run 1) · Ablation harness:
 `f46cc74d3ee865623da80a8279f408076a710691` (run C) · Model: `google-cloud/gemini-3.8-flash` · Second model: not run

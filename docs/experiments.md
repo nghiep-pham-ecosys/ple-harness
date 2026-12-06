@@ -177,8 +177,8 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
 | **16 measured tasks** | **3.100** | **112.3 (89)** | **1,768** | | **3.229** | **209.3** |
 
 - 29-task dev mean: C so far 3.100 / 29 = **0.107** (13 tasks at 0); final1 0.219 (6.343 / 29).
-- On the same 16 tasks: C 3.100 against final1 3.229 with 54 % of the input tokens; points per M input 0.0276
-  against 0.0154. On the 15 tasks of `c-part-new` alone C is 2.632 against 3.229 (-18 %).
+- On the 15 tasks both runs measured (final1 did not run footing-settlement-verification): C 2.632 against final1
+  3.229 (-18 %) with 51 % of the input tokens (107.0 M against 209.3 M); points per M input 0.0246 against 0.0154.
 - Gains: data-hall-mep-routing (0 → 0.607), cooling-water-flush-plan (0 → 0.142), footing-settlement-verification
   (first score). Losses: eor-review-corrections (0.218 → 0), landscape-sheet-revision (0.922 → 0.234, the judge-graded
   task that moved 0.39-0.92 across B1, B2 and final1), heat-rejection, mv-conveyance and division-26 (-0.06 to -0.11).
