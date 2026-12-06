@@ -18,7 +18,7 @@ import os
 import re
 
 # Failure classes, in plotting order (figure 3). Each task falls in exactly one.
-INFRA = "Infrastructure: spend cap, no start, or image build timeout"
+INFRA = "Infrastructure: spend cap, no start, image build or VM disk"
 NO_DELIVERABLE = "Score 0: no valid deliverable graded"
 GATE = "Score 0: deliverable failed a hard gate"
 HARD_MISSED = "Score > 0: hard constraints missed"
@@ -80,7 +80,7 @@ def classify(score: float, infra: bool, metrics: dict | None) -> str:
 
 
 def load_results(path: str) -> dict[str, dict]:
-  """Reads a run's results.json: {task: {score, input, cached, output, calls, max_prompt, infra, reason, cls}}."""
+  """Reads a run's results.json: {task: {score, measured, input, cached, output, calls, max_prompt, infra, reason, cls}}."""
   with open(path, encoding="utf-8") as f:
     data = json.load(f)
   base = os.path.dirname(path)
@@ -99,6 +99,7 @@ def load_results(path: str) -> dict[str, dict]:
     score = float(t["score"])
     out[t["id"]] = {
         "score": score,
+        "measured": bool(t.get("measured", True)),
         "input": tokens.get("input") or 0,
         "cached": tokens.get("cache") or 0,
         "output": tokens.get("output") or 0,
@@ -110,4 +111,18 @@ def load_results(path: str) -> dict[str, dict]:
         "trial": trial,
         "cls": classify(score, bool(reason), metrics),
     }
+  return out
+
+
+def load_parts(paths: list[str], ids) -> dict[str, dict]:
+  """Merges a run split across VMs (run C): measured tasks from each part; every other id in `ids` is an
+  infrastructure loss (the VM disk filled, the evaluator crashed, or the task image did not build)."""
+  out: dict[str, dict] = {}
+  for path in paths:
+    out.update({i: t for i, t in load_results(path).items() if t["measured"]})
+  for i in ids:
+    if i not in out:
+      out[i] = {"score": 0.0, "measured": False, "input": 0, "cached": 0, "output": 0, "calls": [], "max_prompt": 0,
+                "infra": True, "reason": "VM disk full or no image", "status": "not measured", "trial": "",
+                "cls": INFRA}
   return out
