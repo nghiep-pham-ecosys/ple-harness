@@ -141,3 +141,66 @@ Design: `docs/design-2026-12-05.md` §4. Unit tests only (fake endpoint); no mod
 - Points per M input tokens 0.0605 (B2) against 0.0294 (B1) and 0.0295 (final1, same tasks); output tokens 481 k
   against 621 k. landscape back to 0.805 (the B1 drop was judge noise); device-takeoff scores for the first time.
 - Decision: run C uses effort medium (committed in `submission.yaml`).
+
+## 2026-12-05 run C (split across two accounts; results fetched 2026-12-06)
+
+- Harness `f46cc74` (the B2 settings: effort medium, `TOKEN_BUDGET` 10 M, H1-H6, H8, I2-I4 on, I5 off), unchanged on
+  both VMs (manifest `dirty: false`), export on, judge `gemini-3.8-flash`, dataset revision `9ca4de8` (as final1).
+- Part `c-part-new` (new account, 15 tasks, final1 disk): 09:08-12:26 UTC, exit 0, all 15 measured.
+- Part `c-part-old3` (old account, 13 tasks, 250 GB pd-balanced): 12:19-15:21 UTC, exit 1. The VM disk filled
+  (`OSError: [Errno 28] No space left on device` in all three attempts' `harbor.log`), so only
+  footing-settlement-verification was measured. engineers-estimate-check and pre-application-capacity-response died
+  in the evaluator (CancelledError, OSError); the other 10 tasks never got a trial. engineers-estimate-check was
+  running every time the disk filled; that it is the cause is *unverified*. `c-part-old` and `c-part-old2` are void
+  (an image that did not build, then a full disk).
+- solar-supplemental-review was not run: its image did not build on the old VM (failed install step, 1,041 s).
+- `artifacts/` now holds 16 of 29 tasks, imported with `kit artifacts --from` from the two runs; 13 tasks count 0.
+
+| Task | C score | C input M (cached %) | C output k | C time s | final1 score | final1 input M |
+|---|---|---|---|---|---|---|
+| data-hall-mep-routing-offset | 0.000 | 9.1 (87) | 114 | 2904 | 0.000 | 18.4 |
+| seismic-diaphragm-shear | 0.205 | 8.0 (90) | 168 | 1463 | 0.255 | 17.2 |
+| foundation-strategy | 0.237 | 7.9 (90) | 119 | 1682 | 0.275 | 17.0 |
+| division-26-specifications | 0.088 | 10.1 (91) | 132 | 1828 | 0.152 | 16.4 |
+| data-hall-device-takeoff | 0.000 | 10.1 (89) | 65 | 2843 | 0.000 | 16.3 |
+| eor-review-corrections | 0.000 | 10.1 (90) | 105 | 1329 | 0.218 | 16.1 |
+| data-hall-mep-routing | 0.607 | 8.2 (85) | 158 | 1953 | 0.000 | 16.0 |
+| mv-conveyance-study | 0.114 | 8.6 (89) | 99 | 1413 | 0.199 | 15.9 |
+| heat-rejection-life-cycle-cost | 0.157 | 9.1 (91) | 74 | 959 | 0.271 | 15.7 |
+| roof-deck-design | 0.200 | 6.2 (89) | 123 | 1163 | 0.186 | 14.7 |
+| cooling-water-flush-plan | 0.142 | 5.9 (87) | 148 | 1537 | 0.000 | 9.5 |
+| fire-solve-convergence | 0.302 | 2.0 (84) | 48 | 469 | 0.295 | 5.2 |
+| landscape-sheet-revision | 0.234 | 1.7 (84) | 55 | 542 | 0.922 | 3.3 |
+| lv-cable-sizing | 0.256 | 6.0 (90) | 131 | 1062 | 0.282 | 14.8 |
+| wind-diaphragm-shear | 0.089 | 4.0 (89) | 133 | 1033 | 0.175 | 12.9 |
+| footing-settlement-verification | 0.468 | 5.3 (87) | 98 | 1187 | not run (image) | - |
+| **16 measured tasks** | **3.100** | **112.3 (89)** | **1,768** | | **3.229** | **209.3** |
+
+- 29-task dev mean: C so far 3.100 / 29 = **0.107** (13 tasks at 0); final1 0.219 (6.343 / 29).
+- On the same 16 tasks: C 3.100 against final1 3.229 with 54 % of the input tokens; points per M input 0.0276
+  against 0.0154. On the 15 tasks of `c-part-new` alone C is 2.632 against 3.229 (-18 %).
+- Gains: data-hall-mep-routing (0 → 0.607), cooling-water-flush-plan (0 → 0.142), footing-settlement-verification
+  (first score). Losses: eor-review-corrections (0.218 → 0), landscape-sheet-revision (0.922 → 0.234, the judge-graded
+  task that moved 0.39-0.92 across B1, B2 and final1), heat-rejection, mv-conveyance and division-26 (-0.06 to -0.11).
+- The 13 tasks C has not measured scored 3.115 in final1 (data-center-site-model 1.0 of it). Their artifacts are
+  not in `artifacts/`: final1 came from harness `49acfee`, and an entry's artifacts must come from the committed
+  harness.
+- Tokens recorded: 107.0 M input (95.0 M cached) and 1.67 M output in `c-part-new`; 13.2 M input and 0.27 M output in
+  the `c-part-old3` trials that wrote a result. The three engineers-estimate-check trials and the first
+  footing-settlement-verification trial wrote no token count, so the old account spent more than recorded
+  *(verify on the Console)*.
+- Cost: at 13,000 VND per M input *(verify)*, `c-part-new` ≈ 1.39 M VND and the recorded part of `c-part-old3`
+  ≈ 0.17 M VND, plus VM time. Real spend: Console only (Billing → Reports), since neither project has the Cloud
+  Billing API enabled or a billing export.
+
+### Cost estimates for what is left (not run)
+
+Rates as above: 13,000 VND per M input for Gemini 3.8 Flash (blended), VM ~10,500 VND/h *(verify)*. C used 7.0 M
+input per task on average (16 tasks).
+
+| Run | Tasks | Model cost (VND) | VM (VND) | Notes |
+|---|---|---|---|---|
+| Rest of C | the 12 old-account tasks with no measurement | 12 × 5-10 M ≈ 0.8-1.6 M (expected ~1.1 M at 7 M per task) | 4-6 h ≈ 40,000-65,000 | needs a VM disk with room first: the old VM filled 250 GB |
+| solar-supplemental-review | 1 | 5-10 M ≈ 65,000-130,000 | image build up to 3 h + 0.5 h run ≈ 37,000 | its image build failed once at an install step |
+| gpt-oss pilot | 3 | at ~$0.15/M input, ~$0.60/M output *(verify)*, no cache discount: ≈ 60,000-140,000 | ≈ 40,000 | runbook gate |
+| gpt-oss full | 29 | ≈ 0.6-1.3 M | ≈ 100,000-150,000 | after the pilot passes |
