@@ -1,6 +1,7 @@
 # Kaggle submission checklist (Stage 1 Writeup)
 
-Status: written 2026-12-06 for ple-harness#25. Nothing here has been submitted, pushed or run in the cloud.
+Status: written 2026-12-06 for ple-harness#25; updated the same day after the entry commit was built (steps 2-3,
+local only). Nothing here has been submitted or run in the cloud. The entry branch and tag are not pushed yet.
 Who does each step: **MS** = main session (Claude Code orchestrator), **N** = Nghiep. Submitting needs Nghiep's yes
 (ADR 0003, P8).
 
@@ -11,17 +12,19 @@ Sources: the Kaggle Overview as read on 2026-12-05 (`docs/competition-fit-2026-1
 
 | Requirement | Where it is | State |
 |---|---|---|
-| Writeup ≤ 2,000 words | `docs/writeup/draft.md` | 1,884 words without markdown symbols (1,950 by `wc -w`), with the §4 placeholder |
-| Repo URL and the 40-character entry commit SHA at the top | first lines of `draft.md` | URL filled; SHA is filled at step 4 (the commit does not exist yet) |
+| Writeup ≤ 2,000 words | `docs/writeup/draft.md` | 1,943 by `wc -w` with the SHA filled (1,950 before; 1,884 without markdown symbols), with the §4 placeholder |
+| Repo URL and the 40-character entry commit SHA at the top | first lines of `draft.md` | both filled: `fddaad9d0cf13cc8d8007291e64bc6abcb124087` (tag `submission-final1`) |
 | 3 figures: architecture, score against cost, failure breakdown on the 29 dev tasks | `docs/writeup/fig/fig1_architecture.png`, `fig2_score_cost.png`, `fig3_failures.png` | done |
 | Media Gallery cover image | `docs/writeup/fig/cover.png` (1280 × 720) | done |
-| Entry commit: `submission.yaml`, `serve.py`, Apache-2.0 or MIT licence, unpacked `artifacts/` from `eval/run.py` | branch `submission/final1` (step 2) | to build |
-| Entry passes `kit artifacts` and `kit check` | step 3 | `kit artifacts` dry run passed (below); `kit check` see decision D2 |
+| Entry commit: `submission.yaml`, `serve.py`, Apache-2.0 or MIT licence, unpacked `artifacts/` from `eval/run.py` | branch `submission/final1`, tag `submission-final1` (step 2) | built locally 2026-12-06; push at step 4 |
+| Entry passes `kit artifacts` and `kit check` | step 3 | `kit validate` and `kit artifacts` passed on the entry commit (2026-12-06); `kit check` skipped (D2) |
 | A private repo needs the `ple-submission` GitHub App; the repo must be public at close | step 5 and step 9 | to do |
 | Kaggle identity verification (the page showed "Verify now") | step 0 | to do |
 | Deadline | 2027-01-05 23:59 UTC (06/01 06:59 ICT); internal deadline 2027-01-03 | |
 
 ## Decisions for the main session
+
+Both decided by Nghiep on 2026-12-06 (S25): D1 = option A, D2 = skip `kit check`.
 
 **D1. Which commit is the entry.** Nghiep's S25 decision: the submitted run is final run 1 (harness `49acfee`, mean
 of 29 0.219). `main` does not hold it: `main`'s `artifacts/` is the run C import (16 of 29 tasks, harness `f46cc74`),
@@ -49,33 +52,40 @@ the artifacts match.
 0. **N: Kaggle identity verification.** Kaggle → the competition page → "Verify now" (as shown on 05/12). Do it first:
    verification can take time.
 
-1. **MS: confirm D1 (option A) and D2.**
+1. **MS: confirm D1 (option A) and D2.** Done: Nghiep's yes on 2026-12-06 (S25).
 
-2. **MS: build the entry commit** (option A). Local only; the kit copies the run's artifacts with
-   `kit artifacts --from`. `$WS` is the workspace root and `$KIT` the local clone of the competition repository
-   (`google-research/ple` at `5cf736f`); the run data is the gitignored `runs/` folder of the main checkout:
+2. **MS: build the entry commit** (option A). Done 2026-12-06, local only. `$WS` is the workspace root and `$KIT` the
+   local clone of the competition repository (`google-research/ple` at `5cf736f`); the run data is the gitignored
+   `runs/` folder of the main checkout. Commands as run:
 
    ```bash
-   git -C $WS/projects/ple-harness worktree add $WS/.tmp-session/wt/S25-entry -b submission/final1 49acfee
-   cd $KIT && uv run python -m kit artifacts --from $WS/projects/ple-harness/runs/final1-full/ple/runs/final1 $WS/.tmp-session/wt/S25-entry
-   git -C $WS/.tmp-session/wt/S25-entry add -A artifacts
-   git -C $WS/.tmp-session/wt/S25-entry commit -m "chore: final run 1 dev artifacts" -m "Refs ple-harness#25"
+   git -C $WS/projects/ple-harness worktree add $WS/.tmp-session/wt/S25-ple-sub -b submission/final1 49acfee
+   cd $KIT && uv run python -m kit artifacts --from $WS/projects/ple-harness/runs/final1-full/ple/runs/final1 $WS/.tmp-session/wt/S25-ple-sub
+   git -C $WS/.tmp-session/wt/S25-ple-sub add -A artifacts
+   git -C $WS/.tmp-session/wt/S25-ple-sub commit -m "chore: final1 submission artifacts" -m "Refs ple-harness#25"
+   git -C $WS/.tmp-session/wt/S25-ple-sub tag -a submission-final1 -m "Kaggle Stage 1 entry: harness 49acfee + final run 1 dev artifacts (24 of 29 tasks)"
    ```
 
-   What is uploaded for final run 1: the folder `runs/final1-full/ple/runs/final1/artifacts/` (24 task folders,
-   `manifest.json`, `.gitattributes`, `.gitignore`; 34 MiB), copied by the kit into `artifacts/` of the entry. No zip:
-   an archive is refused. The manifest records commit `49acfeea8612d0d5b5d7b658b38943ce074ef0b4`, `dirty: false`.
+   Result: entry commit `fddaad9d0cf13cc8d8007291e64bc6abcb124087` on branch `submission/final1` (parent `49acfee`,
+   adds only `artifacts/`: 285 files), annotated tag `submission-final1` on the same commit.
 
-3. **MS: check the entry.** `cd $KIT && uv run python -m kit artifacts --json <entry worktree>`.
-   Expect `accepted: true`, provenance `harness: same`, `dev_set: same`, counts `ok 24, missing 5`, and one warning
-   for the 5 tasks without a folder (engineers-estimate-check, footing-settlement-verification,
-   solar-supplemental-review, solar-witness-test-package, pre-application-capacity-response). The same command on a
-   scratch clone gave exactly this on 2026-12-06. Then `git status` must be clean.
+   The upload folder: the kit copied `runs/final1-full/ple/runs/final1/artifacts/` (24 task folders,
+   `manifest.json`, `.gitattributes`, `.gitignore`; 34 MiB) into `artifacts/` of the entry commit, unpacked. The
+   competition reads that folder from the entry commit; no zip (an archive is refused). The manifest records commit
+   `49acfeea8612d0d5b5d7b658b38943ce074ef0b4`, `dirty: false`.
 
-4. **MS: push and record the SHA.** Push only the branch `submission/final1` (never merge it into `main`: `main` keeps
-   run C's artifacts). Keep the branch forever; a tag such as `entry-final1` on the same commit protects it from a
-   branch cleanup. Copy `git -C <entry worktree> rev-parse HEAD` (40 characters) into the `Commit:` line of the
-   writeup text, and in a follow-up PR into `docs/writeup/draft.md`.
+3. **MS: check the entry.** Done 2026-12-06 on the committed entry, no Docker and no model call:
+   `cd $KIT && uv run python -m kit validate <entry worktree>` gave `ok: ple-harness, google-cloud/gemini-3.8-flash
+   (Gemini 3.8 Flash); egress none`. `uv run python -m kit artifacts --json <entry worktree>` gave `accepted: true`,
+   provenance `manifest: ok`, `harness: same`, `dev_set: same`, `edited: []`, counts `ok 24, missing 5`, and one
+   warning for the 5 tasks without a folder (engineers-estimate-check, footing-settlement-verification,
+   solar-supplemental-review, solar-witness-test-package, pre-application-capacity-response). `git status` is clean.
+
+4. **MS: push and record the SHA.** Push only the branch `submission/final1` and the tag `submission-final1`
+   (never merge the branch into `main`: `main` keeps run C's artifacts). Keep both forever; the tag protects the
+   commit from a branch cleanup. The SHA `fddaad9d0cf13cc8d8007291e64bc6abcb124087` is in the `Commit:` line of
+   `docs/writeup/draft.md` (ple-harness#25). Before the push, see the gitleaks note under "Mismatches to know": the
+   repo's pre-push hook blocks this commit as it stands.
 
 5. **N: GitHub App for a private repo.** While the repo is private, install the `ple-submission` GitHub App on
    `nghiep-pham-ecosys/ple-harness` only (GitHub → the app's page named on the Kaggle submission form → Install →
@@ -111,8 +121,18 @@ the artifacts match.
 
 - The writeup describes both harness versions. Figure 1 marks what is in `49acfee` (solid boxes) and what only
   `f46cc74` adds (dashed). The figures and `stats.py` live on `main`, not in the entry commit.
-- `docs/experiments.md` compares run C with final run 1 "on the same 16 tasks" (3.100 against 3.229, 54 % of the
-  input). Final run 1 did not run one of those 16 (footing-settlement-verification, image not built), so the writeup
-  uses the 15 tasks both runs measured: 2.632 against 3.229 with 51 % of the input (107.0 M against 209.3 M).
+- `docs/experiments.md` compared run C with final run 1 "on the same 16 tasks" (3.100 against 3.229, 54 % of the
+  input). Final run 1 did not run one of those 16 (footing-settlement-verification, image not built). Fixed on
+  2026-12-06 to the 15 tasks both runs measured, as in the writeup: 2.632 against 3.229 with 51 % of the input
+  (107.0 M against 209.3 M).
+- gitleaks reports 8 findings in the entry commit, all in task-environment files the agent copied into two
+  deliverables (permission-to-operate-memo, backfeed-energization-reply): `files/app/tools/.apps_data/` database
+  dumps of the task's own Wiki.js and OpenProject sandboxes (a signing key, an API key) and
+  `files/app/output/.helpers_cache/db_diff.txt` (password and token fields). They come from the benchmark's task
+  image, not from this project. The pre-push hook (`.githooks/pre-push`) blocks the push, and the step 9
+  full-history scan will report them too. A `.gitleaksignore` or config file in the entry commit would change the
+  harness digest (`harness: same` would fail), and editing `artifacts/` would show up as `edited`. The push needs a
+  decision by the main session or Nghiep: for example a one-off scan config passed outside the repo, or a reviewed
+  push without the hook. CI does not run on this branch (`ci.yml` runs on pull requests and on `main`).
 - `submission.yaml` on `main` comments say "medium is the setting for run C"; the entry (`49acfee`) runs effort
   high. Both are described in the writeup's run table.
