@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Figure 3: failure breakdown on the 29 dev tasks, dev run 2 against final run 1.
+"""Figure 3: failure breakdown on the 29 dev tasks: dev run 2, final run 1 and run C.
 
 Usage:
 
   uv run --with matplotlib python docs/writeup/fig/fig3_failures.py \
-      --run2 RUN2/results.json --final1 FINAL1/results.json [--out OUT_DIR]
+      --run2 RUN2/results.json --final1 FINAL1/results.json [--c C_PART/results.json ...] [--out OUT_DIR]
+
+Run C was split across two VMs: pass each part to --c. Its tasks without a measurement count as infrastructure.
 
 Classes (docs/writeup/fig/_runs.py, after docs/failure-analysis-2026-12-04.md and docs/design-2026-12-05.md):
 infrastructure (spend cap, no start, image build timeout: no agent work graded), score 0 without a valid
@@ -42,12 +44,16 @@ def main() -> None:
   p = argparse.ArgumentParser(description="Figure 3: failure breakdown on the 29 dev tasks")
   p.add_argument("--run2", required=True)
   p.add_argument("--final1", required=True)
+  p.add_argument("--c", action="append", default=[], help="a run C part's results.json (repeatable)")
   p.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__)))
   a = p.parse_args()
   r2, f1 = _runs.load_results(a.run2), _runs.load_results(a.final1)
   tasks = sorted(r2)
+  runs = [("dev run 2\n(0211ffa, no budget)", r2), ("final run 1, submitted\n(49acfee, 14 M budget)", f1)]
+  if a.c:
+    runs.append(("run C\n(f46cc74, 10 M budget)", _runs.load_parts(a.c, tasks)))
   rows = []
-  for name, run in (("dev run 2\n(0211ffa, no budget)", r2), ("final run 1\n(49acfee, 14 M budget)", f1)):
+  for name, run in runs:
     cls, pts, why = {}, {}, set()
     for t in tasks:
       c = run[t]["cls"]
@@ -57,7 +63,7 @@ def main() -> None:
         why.add(run[t]["reason"])
     rows.append((name, cls, pts, sum(run[t]["score"] for t in tasks) / len(tasks), ", ".join(sorted(why))))
 
-  fig, ax = plt.subplots(figsize=(11, 4.6))
+  fig, ax = plt.subplots(figsize=(11, 3.2 + 1.0 * len(rows)))
   for y, (name, cls, pts, mean, why) in enumerate(reversed(rows)):
     left = 0
     for c in _runs.CLASSES:

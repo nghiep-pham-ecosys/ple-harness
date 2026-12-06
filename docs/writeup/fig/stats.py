@@ -3,7 +3,10 @@
 
 Usage (each argument is the results.json that eval/run.py wrote in the gitignored run folder):
 
-  python3 docs/writeup/fig/stats.py --run2 RUN2/results.json --run3 RUN3/results.json --final1 FINAL1/results.json
+  python3 docs/writeup/fig/stats.py --run2 RUN2/results.json --run3 RUN3/results.json --final1 FINAL1/results.json \
+      [--c C_PART/results.json ...] [--b1 B1/results.json --b2 B2/results.json]
+
+Run C was split across two VMs: pass each part's results.json to --c; only tasks with `measured` true count.
 
 Stdlib only. Fields read: `score`, `status`, `tokens.input|cache|output` per task; per trial `agent/serve.log`
 (`model call: N in` lines) and the verifier metrics of our own trial (see _runs.py).
@@ -33,6 +36,9 @@ def main() -> None:
   p.add_argument("--run2", required=True)
   p.add_argument("--run3", required=True)
   p.add_argument("--final1", required=True)
+  p.add_argument("--c", action="append", default=[], help="a run C part's results.json (repeatable)")
+  p.add_argument("--b1")
+  p.add_argument("--b2")
   a = p.parse_args()
   r2, r3, f1 = (_runs.load_results(x) for x in (a.run2, a.run3, a.final1))
   ran = sorted(i for i, t in f1.items() if not t["infra"])
@@ -105,6 +111,55 @@ def main() -> None:
         f"final1 {t['score']:.3f} at {t['input'] / 1e6:.2f} M, {len(t['calls'])} calls, max prompt {t['max_prompt']}, "
         f"counted {sum(t['calls']) / 1e6:.2f} M, first call above 90 k: "
         f"{next((n for n, c in enumerate(t['calls'], 1) if c > 90_000), None)}")
+
+  if a.c:
+    run_c(f1, a.c, a.b1, a.b2)
+
+
+def run_c(f1: dict[str, dict], parts: list[str], b1_path: str | None, b2_path: str | None) -> None:
+  """Section G: run C (harness f46cc74) against final run 1, and the dev runs B1 and B2 on their 5 tasks."""
+  c: dict[str, dict] = {}
+  for path in parts:
+    c.update({i: t for i, t in _runs.load_results(path).items() if t["measured"]})
+  ids = sorted(c)
+  print(f"G. run C: {len(ids)} measured tasks of 29; sum {sum(c[i]['score'] for i in ids):.3f}, "
+        f"mean over 29 {sum(c[i]['score'] for i in ids) / 29:.4f}")
+  inp = sum(c[i]["input"] for i in ids)
+  print(f"  input {inp / 1e6:.1f} M, cached {100 * sum(c[i]['cached'] for i in ids) / inp:.0f} %, output "
+        f"{sum(c[i]['output'] for i in ids) / 1e6:.2f} M, mean input per task {inp / len(ids) / 1e6:.2f} M")
+  calls = [x for i in ids for x in c[i]["calls"]]
+  if calls:
+    print(f"  serve.log calls {len(calls)}, max prompt {max(calls)}, calls above 128 k {sum(x > 128_000 for x in calls)}, "
+          f"largest task input {max(c[i]['input'] for i in ids) / 1e6:.2f} M")
+  both = [i for i in ids if not f1[i]["infra"]]
+  sc, sf = sum(c[i]["score"] for i in both), sum(f1[i]["score"] for i in both)
+  tc, tf = sum(c[i]["input"] for i in both) / 1e6, sum(f1[i]["input"] for i in both) / 1e6
+  print(f"  same {len(both)} tasks as final1: C {sc:.3f} at {tc:.1f} M, final1 {sf:.3f} at {tf:.1f} M, "
+        f"input share {100 * tc / tf:.0f} %, points per M input {sc / tc:.4f} against {sf / tf:.4f}")
+  for name, r in (("final1", f1), ("C", c)):
+    n = sum(len(r[i]["calls"]) for i in both)
+    print(f"  same tasks, {name}: {n} serve.log calls, mean prompt {sum(sum(r[i]['calls']) for i in both) / n / 1e3:.1f} k")
+  d = [c[i]["score"] - f1[i]["score"] for i in both]
+  print(f"  per-task change C - final1: mean abs {sum(map(abs, d)) / len(d):.3f}, max abs {max(map(abs, d)):.3f}")
+  for k in _runs.CLASSES:
+    ids_k = sorted(i for i in ids if c[i]["cls"] == k)
+    if ids_k:
+      print(f"  class {k}: {len(ids_k)}, points {sum(c[i]['score'] for i in ids_k):.2f}: {ids_k}")
+  unrun = [i for i in f1 if i not in c]
+  print(f"  final1 on the {len(unrun)} tasks C did not measure: {sum(f1[i]['score'] for i in unrun):.3f}")
+  for i in ids:
+    print(f"    {i}: C {c[i]['score']:.3f} at {c[i]['input'] / 1e6:.1f} M; final1 {f1[i]['score']:.3f} at "
+          f"{f1[i]['input'] / 1e6:.1f} M{' (not run)' if f1[i]['infra'] else ''}")
+  if b1_path and b2_path:
+    b1, b2 = _runs.load_results(b1_path), _runs.load_results(b2_path)
+    five = sorted(b1)
+    for name, r in (("final1", f1), ("B1 effort high", b1), ("B2 effort medium", b2), ("C", c)):
+      s, t = sum(r[i]["score"] for i in five), sum(r[i]["input"] for i in five) / 1e6
+      print(f"  B tasks, {name}: {s:.3f} at {t:.1f} M, points per M input {s / t:.4f}")
+    # B2 and C ran the same agent code and settings (serve.py unchanged, effort medium): a repeat of 5 tasks
+    d = [abs(b2[i]["score"] - c[i]["score"]) for i in five]
+    print(f"  repeat B2 against C (same harness and settings): mean abs {sum(d) / len(d):.3f}, max abs {max(d):.3f}, "
+          f"per task {dict(zip(five, (round(x, 3) for x in d)))}")
 
 
 if __name__ == "__main__":
