@@ -5,6 +5,7 @@ names say "second model" because the issue named them first.
 
 | Mode | Model | Tasks | Export | What it is for |
 |---|---|---|---|---|
+| `gemini-full --pilot` | `google-cloud/gemini-3.8-flash` (the committed `submission.yaml`) | 1 | off (`--no-export`) | gate before run C |
 | `gemini-full` | `google-cloud/gemini-3.8-flash` (the committed `submission.yaml`) | 29 | on | run C: the `artifacts/` we submit |
 | `gpt-oss --pilot` | `google-cloud/gpt-oss-120b` | 3 | off (`--no-export`) | gate: real cost and behaviour per task |
 | `gpt-oss` | `google-cloud/gpt-oss-120b` | 29 | off (`--no-export`) | cross-model table (rubric criterion 3) |
@@ -54,6 +55,13 @@ scripts/vm-second-model.sh plan "${K[@]}" --mode gpt-oss --pilot
 2. **Never pass gcloud flags through one string variable in zsh.** zsh does not word-split an unquoted
    `$P="--project x --zone y"`, so gcloud gets one wrong argument. Use an array, `G=(--project <PROJECT> --zone
    <ZONE>)` and `"${G[@]}"` (bash and zsh), or write the flags out. The script uses a bash array.
+3. **Guards, not notes (ple-harness#43).** `setup` checks `docker buildx version` and installs the buildx plugin when
+   it is missing; `run` starts with `preflight` (buildx again, then the pilot gate). A full run of a mode refuses to
+   start unless a clean pilot of the same mode wrote `~/pilot-<mode>.json` on the VM less than 24 h ago;
+   `--no-pilot-check` skips the gate and says so in the log. After `eval/run.py`, `scripts/runguard.py refusals` scans
+   the proxy log and the run folder for refused model calls (401/403, spend cap, quota, budget) and prints them as
+   `WARN PROXY-REFUSED` lines next to `RUN-DONE`; `serve.py` writes a `MODEL-REFUSED` line when the endpoint answers
+   401 or 403. A pilot with a refused call or a non-zero exit is not marked.
 
 ## Shared setup
 
@@ -103,7 +111,7 @@ scripts/vm-second-model.sh status "${K[@]}" --run-name load
 - `push` sends this script and the harness at `--harness-ref` (default `HEAD`) as a git bundle, so `~/ple-harness`
   on the VM is a git clone at that commit (`eval/run.py` records the commit in the export). It installs git if
   missing and turns on linger.
-- `vm-setup` installs Docker (get.docker.com), zstd, uv, Harbor 0.20.0 with `websockets`, and clones the kit to
+- `vm-setup` installs Docker (get.docker.com) and checks that `docker buildx version` answers, zstd, uv, Harbor 0.20.0 with `websockets`, and clones the kit to
   `~/ple` at `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2`. It adds the user to the `docker` group and restarts the user's
   systemd manager so units get that group.
 - `vm-load` streams `gs://<BUCKET>/final1-images.tar.zst` through `zstd -d` into `docker load` (no copy on disk), then
@@ -213,6 +221,7 @@ Hard stop 1,200 min. Builds the 4 missing images first, then all 29 tasks with `
 ## Mode `gemini-full` (run C, with export)
 
 ```bash
+scripts/vm-second-model.sh launch "${K[@]}" --mode gemini-full --pilot
 scripts/vm-second-model.sh launch "${K[@]}" --mode gemini-full
 scripts/vm-second-model.sh fetch "${K[@]}" --mode gemini-full
 ```

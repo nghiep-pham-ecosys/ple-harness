@@ -2,8 +2,11 @@
 # Run kit for a PLE dev run on one GCE VM, on any Google Cloud project (ple-harness#32).
 #
 # Two modes (--mode):
-#   gemini-full   29 dev tasks with the committed submission.yaml (Gemini), export ON: artifacts for submission.
+#   gemini-full   29 dev tasks with the committed submission.yaml (Gemini), export ON: artifacts for submission;
+#                 --pilot runs 1 task with export OFF.
 #   gpt-oss       google-cloud/gpt-oss-120b, export OFF (--no-export); --pilot runs 3 tasks, else all 29.
+# A full run refuses to start unless a clean pilot of the same mode finished on the VM within 24 h
+# (scripts/runguard.py; --no-pilot-check skips it, for a pilot of this exact kit that ran elsewhere).
 #
 # Actions. On your machine (they call gcloud with --project/--zone/--account):
 #   plan      print the plan for the mode and the inputs; no cloud call
@@ -18,9 +21,11 @@
 #   revoke    remove the bucket read access that grant added
 #   stop | delete
 # On the VM:
-#   setup     install Docker, zstd, uv, Harbor 0.20.0 and the kit at the pinned commit
+#   setup     install Docker with buildx (checked), zstd, uv, Harbor 0.20.0 and the kit at the pinned commit
 #   load      docker load the saved task images from gs://<bucket>/<images>.tar.zst
-#   run       check images (build the missing ones), kit check, eval/run.py, power off
+#   preflight the checks "run" starts with: docker buildx, and the pilot gate for a full run
+#   run       preflight, check images (build the missing ones), kit check, eval/run.py, scan for refused model
+#             calls (WARN PROXY-REFUSED), mark a clean pilot, power off
 #
 # Required inputs, as flags or environment variables: --project/PROJECT, --account/ACCOUNT, --bucket/BUCKET,
 # --zone/ZONE. The script stops with a message when one is missing.
@@ -42,7 +47,7 @@ PILOT_TASKS_DEFAULT=landscape-sheet-revision,fire-solve-convergence,wind-diaphra
 UNBUILT_TASKS=${UNBUILT_TASKS:-engineers-estimate-check,footing-settlement-verification,solar-supplemental-review,pre-application-capacity-response}
 
 die() { echo "error: $*" >&2; exit 2; }
-usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 ACTION=${1:-}
 [ -n "$ACTION" ] || usage 2
@@ -50,7 +55,7 @@ shift
 case "$ACTION" in -h|--help|help) usage 0 ;; esac
 
 PROJECT=${PROJECT:-}; ACCOUNT=${ACCOUNT:-}; BUCKET=${BUCKET:-}; ZONE=${ZONE:-}
-MODE=${MODE:-}; PILOT=${PILOT:-0}
+MODE=${MODE:-}; PILOT=${PILOT:-0}; PILOT_CHECK=${PILOT_CHECK:-1}
 VM=${VM:-ple-run}
 MACHINE=${MACHINE:-e2-custom-12-49152}
 DISK_GB=${DISK_GB:-250}
@@ -77,6 +82,7 @@ while [ $# -gt 0 ]; do
     --zone) ZONE=${2:-}; shift 2 ;;
     --mode) MODE=${2:-}; shift 2 ;;
     --pilot) PILOT=1; shift ;;
+    --no-pilot-check) PILOT_CHECK=0; shift ;;
     --vm) VM=${2:-}; shift 2 ;;
     --trials) TRIALS=${2:-}; shift 2 ;;
     --hard-stop-min) HARD_STOP_MIN=${2:-}; shift 2 ;;
@@ -101,8 +107,7 @@ BUCKET_ACCOUNT=${BUCKET_ACCOUNT:-$ACCOUNT}
 
 needs_mode() {
   case "$MODE" in
-    gemini-full) [ "$PILOT" = 0 ] || die "--pilot belongs to --mode gpt-oss; gemini-full runs the 29 tasks, or C_TASKS when run C is split" ;;
-    gpt-oss) ;;
+    gemini-full|gpt-oss) ;;
     "") die "missing --mode (gemini-full or gpt-oss)" ;;
     *) die "unknown --mode $MODE (gemini-full or gpt-oss)" ;;
   esac
@@ -112,7 +117,12 @@ needs_mode() {
 # harness); gpt-oss rewrites the VM's copy only.
 mode_settings() {
   needs_mode
-  if [ "$MODE" = gemini-full ]; then
+  if [ "$MODE" = gemini-full ] && [ "$PILOT" = 1 ]; then
+    # a pilot of the exact mode and harness, one task, export off: it never writes the entry's artifacts/
+    MODEL_API=$GEMINI_MODEL; EXPORT=0; TASKS=${PILOT_TASKS:-${PILOT_TASKS_DEFAULT%%,*}}; EXPECTED_MISSING=""
+    SETTINGS=()
+    : "${RUN_NAME:=c-gemini-pilot}"; : "${HARD_STOP_MIN:=360}"
+  elif [ "$MODE" = gemini-full ]; then
     MODEL_API=$GEMINI_MODEL; EXPORT=1; TASKS=${C_TASKS:-}; EXPECTED_MISSING=$UNBUILT_TASKS
     # C_TASKS splits run C across accounts: each part exports its own tasks, and the kit's export merges task folders
     # into the entry's artifacts/ without touching the others (kit/export.py into_entry); keep the harness commit equal
@@ -147,6 +157,9 @@ print_plan() {
   echo "  tasks=${TASKS:-all 29 dev tasks} trials=$TRIALS run=$RUN_NAME hard_stop=${HARD_STOP_MIN} min"
   echo "  images=gs://$BUCKET/$IMAGES.tar.zst build_limit=${LOCAL_BUILD_SEC} s per image, $BUILD_JOBS at a time"
   echo "  images that may be missing and get built: ${EXPECTED_MISSING:-none}"
+  if [ "$PILOT" = 1 ]; then echo "  pilot: a clean finish (exit 0, no refused model call) writes ~/pilot-$MODE.json on the VM"
+  elif [ "$PILOT_CHECK" = 1 ]; then echo "  pilot gate: needs ~/pilot-$MODE.json on the VM, written by a clean pilot < 24 h ago"
+  else echo "  pilot gate: SKIPPED (--no-pilot-check)"; fi
   if [ ${#SETTINGS[@]} -gt 0 ]; then echo "  submission.yaml env on the VM copy: ${SETTINGS[*]}"; else
     echo "  submission.yaml: as committed (no change)"; fi
 }
@@ -155,6 +168,7 @@ print_plan() {
 G=(--project "$PROJECT" --zone "$ZONE" --account "$ACCOUNT")
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
+RUNGUARD=${RUNGUARD:-$HERE/runguard.py}  # next to this script: scripts/ here, ~ on the VM (push copies both)
 
 ssh_vm() { timeout "${SSH_TIMEOUT:-900}" gcloud compute ssh "$VM" "${G[@]}" --command "$1" 2>&1 | grep -v 'private SSH'; }
 wait_ssh() {
@@ -206,11 +220,13 @@ do_push() {
   git -C "$REPO" bundle create "$tmp/harness.bundle" run-on-vm >/dev/null 2>&1 || die "git bundle failed"
   git -C "$REPO" branch -D run-on-vm >/dev/null
   cp "$0" "$tmp/vm-second-model.sh"
+  cp "$RUNGUARD" "$tmp/runguard.py" || die "no $RUNGUARD"
   start_vm
-  gcloud compute scp "$tmp/harness.bundle" "$tmp/vm-second-model.sh" "$VM:/tmp/" "${G[@]}" || die "scp failed"
+  gcloud compute scp "$tmp/harness.bundle" "$tmp/vm-second-model.sh" "$tmp/runguard.py" "$VM:/tmp/" "${G[@]}" \
+    || die "scp failed"
   rm -rf "$tmp"
   ssh_vm "set -e; command -v git >/dev/null || sudo apt-get install -y -q git >/dev/null; \
-sudo loginctl enable-linger \"\$USER\"; cp /tmp/vm-second-model.sh ~/vm-second-model.sh; \
+sudo loginctl enable-linger \"\$USER\"; cp /tmp/vm-second-model.sh /tmp/runguard.py ~/; \
 rm -rf ~/ple-harness; git clone -q -b run-on-vm /tmp/harness.bundle ~/ple-harness; \
 git -C ~/ple-harness log -1 --format='harness %H'; loginctl show-user \"\$USER\" -p Linger"
   echo "pushed harness $sha"
@@ -237,6 +253,7 @@ do_launch() {
   args=(bash "\$HOME/vm-second-model.sh" run --mode "$MODE" --project "$PROJECT" --account "$ACCOUNT"
         --bucket "$BUCKET" --zone "$ZONE" --trials "$TRIALS" --hard-stop-min "$HARD_STOP_MIN" --run-name "$RUN_NAME")
   [ "$PILOT" = 1 ] && args+=(--pilot)
+  [ "$PILOT_CHECK" = 1 ] || args+=(--no-pilot-check)
   [ "$POWER_OFF" = 1 ] || args+=(--keep-on)
   start_vm
   # systemd-run --user under linger: the unit outlives the ssh session (setsid nohup did not)
@@ -272,6 +289,27 @@ ls -la /tmp/$RUN_NAME.tgz"
 }
 
 # ---------------------------------------------------------------- on the VM
+# check_buildx: docker buildx must answer, or no task image builds (S23). $DOCKER may be "sudo docker".
+check_buildx() {
+  local out
+  if out=$(${DOCKER:-docker} buildx version 2>&1); then echo "BUILDX-OK ${out%%$'\n'*}"; return 0; fi
+  echo "error: docker buildx is missing (${out%%$'\n'*}): BuildKit cannot build a task image without it." >&2
+  echo "  install: sudo apt-get install -y docker-buildx-plugin   (Docker's apt repo, as get.docker.com sets up)" >&2
+  echo "       or: sudo apt-get install -y docker-buildx          (Debian/Ubuntu docker.io)" >&2
+  echo "  then check: docker buildx version" >&2
+  return 2
+}
+
+# preflight: what "run" checks before it schedules the hard stop or starts the proxy
+do_preflight() {
+  needs_mode
+  check_buildx || exit 2
+  if [ "$PILOT" = 1 ]; then echo "PILOT-RUN this run is the pilot of --mode $MODE"
+  elif [ "$PILOT_CHECK" = 0 ]; then echo "WARN pilot gate skipped by --no-pilot-check"
+  else python3 "$RUNGUARD" pilot-check --marker "$HOME/pilot-$MODE.json" --mode "$MODE" || exit 2
+  fi
+}
+
 on_vm() { curl -s -m 2 -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/$1"; }
 
 check_vm_project() {
@@ -283,8 +321,14 @@ check_vm_project() {
 do_setup() {
   check_vm_project
   set -e
-  sudo apt-get update -q && sudo apt-get install -y -q git curl zstd ca-certificates >/dev/null
+  sudo apt-get update -q && sudo apt-get install -y -q git curl zstd ca-certificates python3 >/dev/null
   command -v docker >/dev/null || curl -fsSL https://get.docker.com | sudo sh
+  # BuildKit without the buildx component builds no task image (S23: a whole run unmeasured); get.docker.com ships
+  # docker-buildx-plugin, a distro docker.io needs docker-buildx
+  if ! DOCKER="sudo docker" check_buildx >/dev/null 2>&1; then
+    sudo apt-get install -y -q docker-buildx-plugin >/dev/null 2>&1 || sudo apt-get install -y -q docker-buildx >/dev/null 2>&1 || true
+  fi
+  set +e; DOCKER="sudo docker" check_buildx || exit 2; set -e
   sudo usermod -aG docker "$USER"
   command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
   export PATH=$HOME/.local/bin:$PATH
@@ -297,7 +341,7 @@ do_setup() {
   sudo loginctl enable-linger "$USER"
   sudo systemctl restart "user@$(id -u).service"
   set +e
-  echo "SETUP-OK kit $(git -C "$PLE_DIR" rev-parse HEAD), harbor $HARBOR_VERSION, linger on"
+  echo "SETUP-OK kit $(git -C "$PLE_DIR" rev-parse HEAD), harbor $HARBOR_VERSION, $(sudo docker buildx version | head -1), linger on"
 }
 
 do_load() {
@@ -384,6 +428,7 @@ do_run() {
   print_plan
   check_vm_project
   export PATH=$HOME/.local/bin:$PATH
+  do_preflight
   [ "$(git -C "$PLE_DIR" rev-parse HEAD)" = "$KIT_COMMIT" ] || die "kit is not at $KIT_COMMIT (run setup)"
   [ -f "$ENV_FILE" ] || die "no $ENV_FILE: write it by hand on the VM (runbook, shared setup)"
   docker info >/dev/null 2>&1 || die "docker is not usable here: sudo systemctl restart user@\$(id -u).service, then launch"
@@ -411,6 +456,17 @@ do_run() {
   "${cmd[@]}"
   local rc=$?
   echo "RUN-DONE $(date -u +%FT%TZ) exit $rc"
+  # a task that failed in seconds is usually a refused model call (S23: 403 spend cap), so say so next to RUN-DONE
+  local refused=0
+  python3 "$RUNGUARD" refusals "$HOME/proxy-$RUN_NAME.log" "runs/$RUN_NAME" || refused=1
+  if [ "$PILOT" = 1 ]; then
+    if [ "$rc" = 0 ] && [ "$refused" = 0 ]; then
+      python3 "$RUNGUARD" pilot-mark --marker "$HOME/pilot-$MODE.json" --mode "$MODE" --run-name "$RUN_NAME" \
+        --harness "$(git -C "$HARNESS_DIR" rev-parse HEAD 2>/dev/null)"
+    else
+      echo "WARN pilot not marked (exit $rc, refused calls $refused): the full run of --mode $MODE stays blocked"
+    fi
+  fi
   finish "$rc"
 }
 
@@ -434,6 +490,7 @@ case "$ACTION" in
   delete) gcloud compute instances delete "$VM" "${G[@]}" --quiet ;;
   setup) do_setup ;;
   load) do_load ;;
+  preflight) do_preflight ;;
   run) do_run ;;
   *) die "unknown action: $ACTION (see --help)" ;;
 esac

@@ -75,10 +75,28 @@ jobs:
       - name: Scan full history
         run: gitleaks git --redact --no-banner -v .
 
+  unit:
+    name: unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the harness requirements
+        run: python3 -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Run kit parses
+        run: bash -n scripts/vm-second-model.sh
+      - name: Unit tests (no model, no cloud call)
+        run: python3 -m unittest discover -s tests -v
+
   ci-result:
     name: ci-result
     if: always()
-    needs: [yaml, gitleaks]
+    needs: [yaml, gitleaks, unit]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -2296,6 +2296,8 @@ class Agent:
         if exc.status_code == 400 and await self.remedy(str(exc)):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+          if exc.status_code in (401, 403):
+            await self.refused(exc)
           raise
         failure = exc
       except StreamBadRequest as exc:
@@ -2319,6 +2321,25 @@ class Agent:
           f"model call failed ({str(failure)[:300]}); again in {wait}s"
       )
       await asyncio.sleep(wait)
+
+  async def refused(self, exc: openai.APIStatusError) -> None:
+    """Says plainly that the model endpoint refused a call (401 or 403).
+
+    A refused call ends the task in seconds and used to read as a harness
+    error; the reason (a proxy key, a spend cap, a quota) sat in the agent log.
+    The `MODEL-REFUSED` line goes to stderr and to the task log, where
+    scripts/runguard.py finds it after a run.
+
+    Args:
+      exc: The 401 or 403 error from the endpoint.
+    """
+    line = (
+        f"MODEL-REFUSED HTTP {exc.status_code} after {self.calls} call(s):"
+        f" {str(exc)[:300]} (the model endpoint or proxy said no: check its"
+        " key, spend cap and quota; this is not a harness bug)"
+    )
+    print(line, file=sys.stderr, flush=True)
+    await self.session.log(line)
 
   async def remedy(self, error: str) -> bool:
     """Adjusts request parameters for the next call after a bad request.
