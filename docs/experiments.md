@@ -18,7 +18,12 @@ One entry per dev run: date, commit, model, tasks, score, cost, notes.
 | **Mean** | **0.209** | | | |
 
   About 80 % of input tokens were cache reads. Cost per task: pending the billing export (Vertex AI usage shows up within about 24 h).
-- Run 2: all 29 dev tasks on e2-standard-16 (2 slots), harness 0211ffa. Started 2026-12-03 ~15:00 +07; the first download of 26 tasks hit Hugging Face rate limits (HTTP 429) and is retrying.
+- Run 2: all 29 dev tasks on e2-standard-16 (2 slots), harness 0211ffa. Started 2026-12-03 ~15:00 +07; the first
+  download of 26 tasks hit Hugging Face rate limits (HTTP 429). Result: 16 of 29 tasks measured, mean of 29 0.173,
+  341.5 M input tokens; the Vertex AI spend cap (403) cut the run.
+- Run 3 (2026-12-04): the 8 tasks that hit the cap, harness c855987 with `TOKEN_BUDGET` 8 M. Result: all 8 measured,
+  mean 0.080, 53.0 M input tokens; 5 tasks reached the budget and scored 0.
+- Per-task results and causes of runs 2 and 3: `docs/failure-analysis-2026-12-04.md`.
 
 ## 2026-12-04 final run 1 (final1)
 
@@ -41,8 +46,10 @@ One entry per dev run: date, commit, model, tasks, score, cost, notes.
 | Agent time | 10.38 h in all, 8.4-72.1 min per trial |
 | Zero scores | cooling-water-flush-plan, data-hall-device-takeoff, data-hall-mep-routing, data-hall-mep-routing-offset |
 
+- Final result, all 24 queued tasks: 6.343 points, mean of 29 0.219 (0.264 of 24), 261.1 M input tokens
+  (`docs/writeup/draft.md` §1; rewards in `artifacts/manifest.json` at tag `submission-final1`).
 - Per-trial numbers, causes and the next-run design: `docs/design-2026-12-05.md`.
-- Cost: Vertex not on the Console yet (about 24 h lag).
+- Cost: the billed Vertex figure was not recorded here; the design doc §2.3 has an estimate for the first 19 trials.
 
 ## 2026-12-05 harness changes for dev run B (ple-harness#9)
 

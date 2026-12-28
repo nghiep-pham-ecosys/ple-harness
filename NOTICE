@@ -5,3 +5,7 @@ This product includes software from google-research/ple
 (https://github.com/google-research/ple, commit 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2),
 Copyright 2026 Google LLC, licensed under the Apache License, Version 2.0.
 Files derived from it keep their original copyright headers.
+
+The folders under `artifacts/` were written by the harness while it worked on the public dev tasks of the PLE dataset
+(https://huggingface.co/datasets/google/physical-engineerings-last-exam), which its page lists under the Creative
+Commons Attribution 4.0 licence (checked 2026-12-28). They can contain parts of the task material, changed by the agent.
