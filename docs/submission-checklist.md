@@ -1,7 +1,7 @@
 # Kaggle submission checklist (Stage 1 Writeup)
 
-Status: written 2026-12-06 for ple-harness#25; updated the same day after the entry commit was built (steps 2-3,
-local only). Nothing here has been submitted or run in the cloud. The entry branch and tag are not pushed yet.
+Status: done on 2026-12-06 (ple-harness#25). The entry branch and tag are pushed, the writeup was submitted on Kaggle, and
+the repo is public. The text below is the checklist as written before the push; its "to do" states are not updated.
 Who does each step: **MS** = main session (Claude Code orchestrator), **N** = Nghiep. Submitting needs Nghiep's yes
 (ADR 0003, P8).
 
